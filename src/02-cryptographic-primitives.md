@@ -3,13 +3,11 @@
 This chapter enumerates every cryptographic primitive that an
 interoperable Konstruct implementation MUST use, with concrete
 parameters, byte sizes, and crate-level references to the verified
-reference implementation. Three core suite identifiers are currently
-accepted by `construct-core`: Suite 1 (classical ratchet), Suite 2
-(hybrid Ed25519 + ML-DSA-65 signatures), and Suite 4 (sparse continuous
-ML-KEM-768 ratchet, one post-quantum key per message). Suite 3, an
-earlier PQ-ratchet design that mixed one key per *epoch* instead of per
-message, is retired without a compatibility path (§2.4). Independently of the suite, every session opens with
-PQXDH v2 — ML-KEM-1024 in the initial root key — and a session is not
+reference implementation. Every session a current client opens runs
+Suite 4: the Double Ratchet with a sparse continuous ML-KEM-768 ratchet,
+one post-quantum key per message (§2.4). Suites 1 (classical ratchet) and
+2 (hybrid signatures) are still recognised as identifiers. Every session
+opens with PQXDH v2 — ML-KEM-1024 in the initial root key — and is not
 created without it (§2.3, Chapter 4).
 
 Keywords MUST, MUST NOT, SHOULD, MAY are per
@@ -36,7 +34,7 @@ In the WirePayload header it is encoded as `u16` little-endian
 (`construct-core/src/wire_payload.rs`). Signature
 prologues use their own explicitly-specified byte order (§2.2.2).
 The accepted IDs — currently `1`, `2` and `4` — are defined in
-`SuiteID::new` (`construct-core/src/crypto/suite_id.rs`); `3` is named
+`SuiteID::new` (`construct-core/src/suite_id.rs`); `3` is named
 only so a refusal can say what it refused
 (`SuiteID::RETIRED_PQ_RATCHET_V1`).
 
@@ -75,9 +73,9 @@ only so a refusal can say what it refused
 `spk_rotation_epoch` is a freshness/replay field carried beside the
 prekey in the bundle; it is not part of the current prekey signature
 message. Server verification builds the prekey message in
-`construct-server/key-service/src/core.rs:150`-`:179`; the shared
+`construct-server/key-service/src/core.rs`; the shared
 hybrid helper builds the same bytes in
-`construct-server/crates/construct-crypto/src/pqc/hybrid.rs:55`-`:65`.
+`construct-server/crates/construct-crypto/src/pqc/hybrid.rs`.
 
 ### 2.2.3 ChaCha20-Poly1305 AEAD
 
@@ -101,7 +99,7 @@ per-file key and the SHA-256 of the blob never reach the media server — they
 travel end-to-end inside the (ChaCha20-Poly1305-sealed) message, so the
 server stores only an opaque blob. Since construct-core 0.33.0 (2026-10-04)
 the core seals and opens media for every client (`seal_media`, `open_media`,
-`construct-core/src/media.rs:99`-`:164`), and the blob is **padded to a
+`construct-core/src/media.rs`), and the blob is **padded to a
 Padmé bucket**:
 
 ```text
@@ -112,12 +110,12 @@ Padmé(L): L rounded up so that only its top ⌊log₂ ⌊log₂ L⌋⌋ + 1 bit
 ```
 
 Padmé (Nikitin et al., *Reducing Metadata Leakage from Encrypted Files and
-Communication with PURBs*, PETS 2019; `padme`, `media.rs:79`-`:87`) costs at
+Communication with PURBs*, PETS 2019; `padme`, `media.rs`) costs at
 most 12 % and about 3 % from 64 KiB up, and reduces what the size reveals
 from log L to log log L bits. The 4 096-byte floor keeps small files — an
 avatar, a short voice note — from being told apart by size. On open, the
 length prefix MUST fit the payload and every padding byte MUST be zero
-(`unpad`, `media.rs:168`), so each file has one encoding. The errors these functions raise, and how
+(`unpad`, `media.rs`), so each file has one encoding. The errors these functions raise, and how
 they reach the client, are in
 [Appendix A §A.12](./appendix-a-errors.md#a12-media-blobs--mediaerror).
 
@@ -146,7 +144,7 @@ Ratchet stays on ChaCha20-Poly1305.
 | KEM identity seed (Ch. 4 §4.4.4) | empty | ML-DSA-65 seed (32 B) | `b"Construct-KEM-identity-v1"` (25 B) | 64 |
 | Identity answer, root (Ch. 4 §4.4.4) | `kik_ss` | `RK` | `b"Construct-KEM-identity-root-v1"` (30 B) | 32 |
 | Identity answer, chain (Ch. 4 §4.4.4) | `kik_ss` | `CK` | `b"Construct-KEM-identity-chain-v1"` (31 B) | 32 |
-| Classical X3DH root key (builds without `post-quantum` only) | `[0xFF; 32]` | `DH_combined` | `b"Construct-X3DH-RootKey-v1"` (25 B) | 32 |
+| Classical X3DH root key (no shipping client opens such a session) | `[0xFF; 32]` | `DH_combined` | `b"Construct-X3DH-RootKey-v1"` (25 B) | 32 |
 | Initial Double Ratchet root normalisation | `[0xFE; 32]` | X3DH root key | `b"InitialRootKey"` (14 B) | 32 |
 | Double Ratchet root step (Ch. 5 §5.2) | `RK` | `dh_out` (32 B) | `b"Double-Ratchet-Root-Key-Expansion"` (33 B) | 64 |
 | Double Ratchet chain step (Ch. 5 §5.2) | `CK` | empty string | `b"Double-Ratchet-Chain-Key-Expansion"` (34 B) | 64 |
@@ -164,24 +162,13 @@ The PQ ratchet HKDF calls (`pq_epoch_chains`, `pq_chain_step`,
 `mix_pq_message_key`, `pq_ek_hash`) are in
 `construct-core/src/crypto/messaging/double_ratchet/internals.rs`.
 
-> **Changed in construct-core 0.24.0** (PQR-2,
-> `decisions/pq-ratchet-per-message-chain.md`). Until then the PQ
-> message-key mix used a single `pq_epoch_secret` stored for the
-> lifetime of an epoch (`info = b"construct-pqr-msg-v1"`, retired with
-> Suite 3), so every message key of an epoch was derived from the same
-> salt. The epoch secret is now spent once, into the two chain keys
-> above, and never stored (§2.4).
+### 2.2.5 PBKDF2 (recovery phrase)
 
-### 2.2.5 PBKDF2 (password-based KDF)
-
-- Algorithm: PBKDF2 per [RFC 8018](https://www.rfc-editor.org/rfc/rfc8018),
-  HMAC-SHA-256 PRF.
-- Crate: `pbkdf2 0.12` with the `simple` feature.
-- Iterations (reference default): **100 000**
-  (`construct-core/src/config.rs:131`).
-- Use site: master-key derivation for at-rest encryption of recovery
-  artefacts. PBKDF2 is **not** used in the wire protocol, only in
-  application-level key wrapping.
+PBKDF2-HMAC-SHA-512, 2048 iterations, as [BIP-39](https://github.com/bitcoin/bips/blob/master/bip-0039.mediawiki)
+defines it, turns a recovery phrase into a seed
+(`construct-core/src/crypto/recovery.rs`,
+[Chapter 11](./11-account-recovery.md)). It is used nowhere else: no
+password protects a key in this protocol.
 
 ### 2.2.6 Argon2id (anti-spam PoW)
 
@@ -201,22 +188,17 @@ The PQ ratchet HKDF calls (`pq_epoch_chains`, `pq_chain_step`,
 
 Every session's initial root key includes an ML-KEM-1024 shared secret
 ([Chapter 4 §4.3](./04-session-handshake.md#43-initiator-path)). This is
-not a suite: it applies to Suites 1, 2 and 3 alike, and there is no
-classical-only way to open a session with a shipping client.
-
-> **Changed 2026-09-25.** Earlier revisions specified PQXDH v1: an
-> ML-KEM-768 secret mixed into the root key *after* the first DH ratchet
-> step (`info = "construct-pqxdh-v1"`), which left the first chain of every
-> session classical only, and made PQ optional. v1 is removed without a
-> compatibility path.
+not a suite, and there is no classical-only way to open a session with
+a shipping client.
 
 ### 2.3.1 ML-KEM-1024 (prekeys and the first message)
 
 - Algorithm: ML-KEM-1024 per [NIST FIPS 203](https://csrc.nist.gov/pubs/fips/203/final).
-- Crate: `ml-kem` (feature `post-quantum`, which every platform build enables).
+- Crate: `ml-kem`. Since construct-core 0.56.0 it is compiled into every
+  build; there is no feature to leave out.
 - Encapsulation key: **1568 bytes**. Ciphertext: **1568 bytes**. Shared secret: **32 bytes**.
 - Secret keys are generated and kept by the core as 64-byte seeds
-  (`MLKEM_SEED_SIZE`, `construct-core/src/crypto/pq_x3dh.rs:155`).
+  (`MLKEM_SEED_SIZE`, `construct-core/src/crypto/pq_x3dh.rs`).
 - Implementations MUST use the FIPS 203 final variant.
 
 ML-KEM-768 (1184-byte key, 1088-byte ciphertext) is used only in the
@@ -263,9 +245,8 @@ hybrid signatures cover
 `"KonstruktX3DH-v1" || [0x00, 0x01] || SPK_pub` for the X25519 SPK and
 `"KonstruktX3DH-v1" || [0x00, 0x11] || created_at || KEM_pub` for every
 ML-KEM-1024 prekey. Reference sizes and verification behaviour:
-`construct-core/src/crypto/suites/hybrid.rs:1`-`:35`,
-`construct-server/shared/proto/services/key_service.proto:248`-`:270`,
-and `construct-ios` `Security/HybridBundleVerifier.swift:34`-`:120`.
+`construct-core/src/crypto/suites/hybrid.rs` and
+`construct-core/src/crypto/kyber_prekey_auth.rs`.
 
 For opening a session, the hybrid fields are **required**
 (`construct-core/src/orchestration/pq_prekey_plan.rs`): a bundle without
@@ -277,55 +258,28 @@ Until 2026-09-24 no receiving side checked Kyber signatures at all, and a
 substituted Kyber key would have received the ML-KEM secret of every
 session opened to that device while every indicator said "PQ".
 
-The hybrid key's own trust root is still its Ed25519 cross-signature; the
-identity and addressing layer is not post-quantum (Chapter 7).
+Between two people, the hybrid key's own trust root is its Ed25519
+cross-signature and the first sight of it. Between the devices of one
+account it is the device certificate ([Chapter 14](./14-own-devices.md)),
+which is hybrid itself.
 
 ## 2.4 Suite 4 — Sparse continuous PQ ratchet, per-message chains
 
 Suite 4 (`0x0004`) is a ratchet-level extension, not a new protobuf
-`CryptoSuite` bundle value, and it is not negotiated from the bundle at all: it is mandatory
-wherever the `post-quantum` build feature is present (every platform build, §2.3.1). An
-initiator with that feature always proposes it
-(`session_api::negotiated_initiator_suite`/`local_supports_pq_ratchet`,
-`construct-core/src/crypto/session_api.rs`), and a responder built the same way refuses a first
-message on any other suite (`PQXDH_REQUIRED`, `construct-core/src/orchestration/orchestrator.rs`).
-The iOS client's bundle-to-suite mapping produces only core suite 1 or 2
-(`construct-ios` `Networking/gRPC/Services/KeyServiceClient.swift`) — suite 4 is never read out of
-a bundle, it is simply what every current build runs.
+`CryptoSuite` bundle value, and it is not negotiated: an initiator always proposes it
+(`negotiated_initiator_suite`, `construct-core/src/crypto/session_api.rs`), and a responder
+refuses a first message without PQXDH v2 (`PQXDH_REQUIRED`,
+[Appendix A](./appendix-a-errors.md)).
 
-> **Changed with PQXDH v2** (2026-09-25, construct-core 0.18,
-> `decisions/pqxdh-v2-mandatory-pq-cutover.md`). Suite 4 (then Suite 3) used to be negotiated
-> per session from an unsigned `supports_pq_ratchet` capability flag the server served beside the
-> bundle: a device that had advertised or used it was refused (`PQ_DOWNGRADE_REFUSED`) if a later
-> bundle dropped the flag. The same commit that landed PQXDH v2 removed both the flag and its
-> downgrade ledger (`prd`) — there was nothing left for either side to negotiate once the suite
-> became mandatory. A bundle that still carries the old field is read as before and the field is
-> ignored.
-
-> **Changed in construct-core 0.24.0** (PQR-2,
-> `decisions/pq-ratchet-per-message-chain.md`). Suite 3 (`0x0003`) was
-> this same sparse exchange, but a completed epoch's ML-KEM secret was
-> *stored* and mixed unchanged into every message key of the epoch —
-> roughly sixteen DH-ratchet turns' worth of messages sharing one PQ
-> contribution, with four such secrets retained for late deliveries. A
-> stolen session state plus a broken X25519 therefore read every
-> message of those epochs, already-read ones included: the classical
-> half of the ratchet had per-message forward secrecy, the
-> post-quantum half had only per-epoch. Suite 3 is retired without a
-> compatibility path, as PQXDH v1 was before it (§2.3): its messages
-> are refused at unpack (`RetiredSuite(3)`, Appendix A §A.4) and its
-> stored sessions are refused at restore — the next send opens a
-> fresh Suite 4 session. What is unchanged by this revision: the
-> exchange protocol itself (EK proposal, CT completion, cadence,
-> `ek_hash` disambiguation — rules 1–4 below), where in the frame the
-> PQ material rides, and the mixing shape (the PQ key as the HKDF
-> salt, §2.2.4).
-
-At a configured cadence (§2.4.3), the designated Suite 4 initiator attaches an
+At a fixed cadence (§2.4.3), the Suite 4 initiator attaches an
 ML-KEM-768 encapsulation key to outgoing messages. The peer
 encapsulates once and re-attaches the ciphertext until the initiator
-activates the epoch — this exchange is unchanged from Suite 3. What changed is what a
-completed epoch *yields*.
+activates the epoch.
+
+Suite 3 (`0x0003`) was the same exchange with the epoch's secret stored and mixed unchanged into
+every message key of the epoch, so a stolen session state and a broken X25519 read the whole
+epoch. It is retired without a compatibility path: its messages are refused at unpack
+(`RetiredSuite(3)`, Appendix A §A.4) and its stored sessions at restore.
 
 ### 2.4.1 From an epoch secret to two chains
 
@@ -371,13 +325,13 @@ downgrade. The implemented state machine is `pq_epoch_chains`, `pq_chain_step`, 
 `pq_receive_key`, `mix_pq_message_key`
 (`construct-core/src/crypto/messaging/double_ratchet/internals.rs`); full receiver procedure and
 retention bound: [Chapter 5 §5.8](./05-message-encryption.md#58-decryption-ratchetdecrypt) and
-[§5.8.3](./05-message-encryption.md#583-pq-ratchet-retention-suite-4).
+[§5.8.3](./05-message-encryption.md#583-pq-ratchet-retention).
 
 ### 2.4.2 Known-answer vectors
 
 For `secret = 0x42` repeated 32 times, `epoch = 1`, Double Ratchet message key `= 0x07` repeated
 32 times (`construct-core/src/crypto/messaging/double_ratchet/tests.rs`,
-`test_pqr2_derivations_known_answers`, recomputed independently in Python `hmac` against RFC 5869
+`test_pqr2_derivations_known_answers`; recomputed independently in Python `hmac` against RFC 5869
 when pinned, 2026-09-30):
 
 | Derivation | Value (hex) |
@@ -389,54 +343,34 @@ when pinned, 2026-09-30):
 | Message key mixed from the key at index 0 | `bd28758bb7c74d3d64fee6e4002b4f6e716169c1148aea322b9800a505976966` |
 
 The responder's chains are the initiator's, crossed: the responder's receive chain equals the
-initiator's send chain and vice versa. These are the vectors another implementation (or
-`construct-tui`, paused, §7.2) checks itself against once published to
-`construct-protos/conformance`.
+initiator's send chain and vice versa. These are the vectors another implementation checks itself against.
 
 ### 2.4.3 Cadence and retention
 
 | Parameter | Reference value | Source |
 |---|---|---|
-| Rekey cadence | 16 DH-ratchet turns | `construct-core/src/config.rs` |
-| Cadence bounds (env override) | clamped to `[4, 64]` | `config.rs` |
-| Rekey age floor (`pq_ratchet_max_age_seconds`) | 7 days | `config.rs` |
+| Rekey cadence (`PQ_RATCHET_INTERVAL`) | 16 DH-ratchet turns | `construct-core/src/limits.rs` |
+| Rekey age (`PQ_RATCHET_MAX_AGE_SECONDS`) | 7 days | `limits.rs` |
 | Retained epochs' chains | 2 (current + previous) — `PQ_CHAIN_RETENTION` | `double_ratchet/mod.rs` |
 | PQ skipped-key bounds | shared with the classical `MKSKIPPED` bounds: 1000 keys, 2000-message jump, 7-day age | [Chapter 5 §5.8.1](./05-message-encryption.md#581-mandatory-dos-guards) |
-| Unanswered proposal abandoned after | `max_skipped_message_age_seconds` | `internals.rs` (`abandon_unanswered_pq_exchange`) |
+| Unanswered proposal abandoned after | `MAX_SKIPPED_MESSAGE_AGE_SECONDS`, 7 days | `internals.rs` (`abandon_unanswered_pq_exchange`) |
 
 The rekey-cadence counter advances inside the DH ratchet step, so the unit is a **DH ratchet
 turn — a change of conversational direction — not a message and not elapsed time**. A one-sided
 burst of a hundred messages performs no DH step and so makes no PQ progress by the turn count
 alone; sixteen alternations do.
 
-> **Changed in construct-core 0.24.1** (PQR-1, TODO 64.1). Until then the turn count was the only
-> trigger, so a conversation that never changes direction — one side always writing, the other
-> always reading — never took a DH step and so never rekeyed: the epoch the PQ ratchet started
-> with was the epoch it kept forever, the exact state the ratchet exists to leave. The exchange
-> initiator now also checks the current epoch's age on every `encrypt` call
-> (`maybe_start_pq_exchange_by_age`) and proposes a new one, turns or not, once it has stood for
-> `pq_ratchet_max_age_seconds` — 7 days, the floor Apple PQ3 guarantees; the turn-counted path
-> checks the same age and fires early too. `pq_epoch_since` (set when an epoch completes, and at
-> session creation) is the clock; it is persisted (CFE `CfePqRatchetStateV2.since`), and a
-> restored blob with no value for it is read as maximally old, so the next send proposes rather
-> than trusting an age it cannot know.
->
-> **Corrected 2026-10-01** (construct-core `68cd63c`, test only). This note used to say the gap
-> was still open: only the exchange initiator proposes, so a conversation in which only the
-> *responder* writes could not rekey, and closing that needed roles that alternate per epoch. It
-> missed delivery receipts. The initiator answers every delivered message with a receipt sent
-> through the session (§2.4.4 rule 6), so its `encrypt` runs, the age check runs with it, and the
-> proposal rides on the receipt; the responder's next message carries the ciphertext and the next
-> receipt promotes the epoch
-> (`test_pqr1_a_responder_only_conversation_rekeys_through_the_initiators_receipts`).
-> Alternating roles would not have helped any case: every exchange needs both sides to send at
-> least once, whoever proposes. A peer that sends nothing at all — not even receipts — is a
-> device that is off, and no assignment of roles rekeys with it.
-
 A pending EK/CT field is attached by `encrypt` to *every* outgoing frame, which includes control
 frames such as delivery receipts. A peer that only sends receipts therefore both advances the
-turn counter and carries the exchange forward, without the user replying — and, since 0.24.1, is
-also what makes the age check itself run (it runs on every `encrypt`, receipts included).
+turn counter and carries the exchange forward, without the user replying.
+
+Turns alone would never rekey a conversation in which one side only writes, so the age counts as
+well: on every `encrypt`, receipts included, the exchange initiator checks how long the current
+epoch has stood and proposes a new one after 7 days (`maybe_start_pq_exchange_by_age`) — the floor
+Apple PQ3 guarantees. The time is persisted with the session; a restored session that has none is
+read as maximally old. A conversation in which only the *responder* writes rekeys through the
+initiator's receipts (§2.4.4 rule 6). A peer that sends nothing at all, not even receipts, is a
+device that is off, and no assignment of roles rekeys with it.
 
 Only the **current** epoch keeps a send chain: starting a newer epoch's send chain erases the
 older one outright. The **previous** epoch keeps its receive chain one epoch longer, so a message
@@ -444,7 +378,7 @@ sent just before the peer switched epochs still decrypts; beyond `PQ_CHAIN_RETEN
 epoch is dropped. This is a hard bound with a hard consequence, unchanged in kind from Suite 3: a
 message naming an epoch outside the retained set, and not covered by an already-kept skipped PQ
 key, is a decrypt error by the same no-silent-downgrade rule as an unknown epoch. It replaces
-Suite 3's `PQ_EPOCH_RETENTION = 4` stored secrets, and answers `PQR-4` (Chapter 7 §7.3): the bound
+Suite 3's `PQ_EPOCH_RETENTION = 4` stored secrets: the bound
 on out-of-order tolerance is now the same skipped-key window the classical half already uses, not
 an independently-sized epoch count.
 
@@ -531,8 +465,7 @@ memory is released:
 | Chain key superseded by `KDF_CK` | Immediately on derivation of the successor |
 | Decrypted plaintext the core does not hand on (a control frame's header around its body, the notification peek's text) | As soon as it is classified (construct-core 0.45.1; Chapter 5 §5.8.4) |
 
-The reference uses `zeroize` / `zeroize::Zeroizing` from the
-`zeroize 1.7` crate for these. Long-term keys (`IK_priv`, `SK_priv`)
+The reference uses the `zeroize` crate (1.x) for these. Long-term keys (`IK_priv`, `SK_priv`)
 are kept in platform-protected storage; they are not zeroised at
 runtime because they are needed across process lifetimes.
 
@@ -550,7 +483,7 @@ specification:
 | Info (PQXDH root key, prefix) | `b"Construct-PQXDH-RootKey-v3"` | 26 B |
 | Info (KEM identity seed) | `b"Construct-KEM-identity-v1"` | 25 B |
 | Info (identity answer, root / chain) | `b"Construct-KEM-identity-root-v1"` / `b"Construct-KEM-identity-chain-v1"` | 30 / 31 B |
-| Info (classical X3DH root key, non-PQ builds) | `b"Construct-X3DH-RootKey-v1"` | 25 B |
+| Info (classical X3DH root key) | `b"Construct-X3DH-RootKey-v1"` | 25 B |
 | Kyber prekey sign-message suite byte | `0x11` | 1 B |
 | Kyber SPK maximum age (signed `created_at`) | 30 days | — |
 | PQXDH v2 flag in wire `suite_id` | `0x0100` | — |
@@ -566,7 +499,7 @@ specification:
 | Suite 2 ID | `0x0002` | 2 B (`u16`; LE in WirePayload, BE inside X3DH prologue) |
 | Suite 3 ID (retired, PQR-2) | `0x0003` | 2 B; refused at unpack (`RetiredSuite`) and at session restore |
 | Suite 4 ID | `0x0004` | 2 B (`u16`; LE in WirePayload) |
-| PQ ratchet rekey cadence | 16 ratchet turns (clamped `[4, 64]`) | — |
+| PQ ratchet rekey cadence | 16 ratchet turns, or 7 days | — |
 | PQ ratchet retained epochs' chains (`PQ_CHAIN_RETENTION`) | 2 (current + previous) | — |
 | PQ key index wire encoding | unsigned LEB128, minimal, 1–5 B | — |
 | ML-KEM-1024 encapsulation key (prekeys) | 1568 | B |

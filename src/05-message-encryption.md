@@ -28,13 +28,15 @@ material MUST be zeroised immediately after use.
 | PN | `u32` | 0 | Number of messages in the previous sending chain |
 | MKSKIPPED | `Map<(DHr, n), [u8;32]>` | `{}` | Per-message keys for out-of-order delivery |
 | `current_pq_epoch` | `u32` | 0 | Suite 4 (PQ ratchet) only: highest completed PQ epoch — the one outgoing messages key on |
-| `pq_chains` | bounded list | `{}` | Suite 4 only: the current and previous epoch's send/receive chain keys (§2.4), capped at `PQ_CHAIN_RETENTION = 2`. Not the ML-KEM shared secret itself — that is spent into these chains once and discarded (PQR-2) |
+| `pq_chains` | bounded list | `{}` | Suite 4 only: the current and previous epoch's send/receive chain keys (§2.4), capped at `PQ_CHAIN_RETENTION = 2`. Not the ML-KEM shared secret itself — that is spent into these chains once and discarded |
 | `pq_skipped_keys` | `Map<(epoch, index), [u8;32]>` | `{}` | Suite 4 only: PQ chain keys passed over on the way to a later index — the PQ counterpart of `MKSKIPPED`, bounded the same way |
-| pending PQ exchange / ciphertext | optional | none | Suite 4 only: in-flight sparse PQ ratchet material (the exchange protocol — EK proposal, CT completion, cadence — is unchanged by PQR-2; only what a completed epoch yields changed) |
-| handshake header | optional | Ch. 4 §4.3 Step 5 | INITIATOR only: `EK_A`, `opk_id`, `kem_ct`, `kyber_otpk_id`, repeated on every outgoing message until the peer's first reply |
+| pending PQ exchange / ciphertext | optional | none | Suite 4 only: an encapsulation key proposed or a ciphertext owed, repeated until the peer answers (§2.4) |
+| handshake header | optional | Ch. 4 §4.3 Step 5 | INITIATOR only: `EK_A`, `opk_id`, `kem_ct`, `kyber_otpk_id`, `KIK_A`, repeated on every outgoing message until the peer's first reply |
+| left receiving chains | up to 5 | `{}` | For each receiving chain the ratchet has moved past: its DH key and how far it was read. Tells a duplicate from a forked state (§5.8) |
+| `peer_ad_version` | `u8` | 3 | The highest AD version the peer has sent (§5.4) |
 
-The reference implementation packs these into
-`SessionState` in `construct-core/src/crypto/messaging/double_ratchet/`.
+Reference: `DoubleRatchetSession`
+(`construct-core/src/crypto/messaging/double_ratchet/mod.rs`).
 
 A device holds, per peer device, **one current state and up to three previous states**
 (§5.9). What this chapter calls "the session" is the current state unless stated otherwise.
@@ -74,7 +76,7 @@ WirePayload (header, 52 bytes fixed + variable extension fields) ::=
     kyber_otpk_id       : u32  little-endian         (4 B)  -- 0 if N/A
     kem_len             : u16  little-endian         (2 B)
     prev_chain_length   : u32  little-endian         (4 B)
-    suite_id            : u16  little-endian         (2 B)  -- bits 0x0100 / 0x0200 / 0x0400, below
+    suite_id            : u16  little-endian         (2 B)  -- bits 0x0100 / 0x0200 / 0x0400 / 0x0800, below
     -- followed by kem_ct (kem_len bytes; absent when kem_len = 0)
     -- followed by u16 LE len + KIK_A (1568 B) when bit 0x0200 is set (first flight only)
     -- followed by u16 LE len + kik_ct (1568 B) when bit 0x0400 is set (responder, until proved)
@@ -84,17 +86,18 @@ WirePayload (header, 52 bytes fixed + variable extension fields) ::=
 ```
 
 `HEADER_SIZE = 52` bytes is fixed by the reference (sum of the field
-sizes above, `construct-core/src/wire_payload.rs:25`-`:56`). The
+sizes above, `construct-core/src/wire_payload.rs`). The
 variable KEM ciphertext follows the header when `kem_len > 0`: it is the
 PQXDH v2 handshake header (Ch. 4 §4.3 Step 5), 1568 bytes of ML-KEM-1024
 ciphertext, present on every message of the initiator's first flight and
 absent afterwards. A frame that carries it sets bit `0x0100` of `suite_id`
-(`PQXDH_V2_FLAG`, `wire_payload.rs:39`); `unpack` strips the bit, so the
+(`PQXDH_V2_FLAG`, `wire_payload.rs`); `unpack` strips the bit, so the
 suite the AEAD authenticates is the low byte. Bit `0x0200` marks the
 initiator's KEM identity key after the ciphertext, and is valid only with
 `0x0100`; bit `0x0400` marks the responder's answer to it (Ch. 4 §4.4.4).
 Both objects are exactly 1568 bytes; any other length is refused at
-unpack. A platform MUST hand the whole payload to the core: a message
+unpack. Bit `0x0800` says the AEAD was sealed over AD version 4 (§5.4).
+A platform MUST hand the whole payload to the core: a message
 rebuilt from parsed fields loses the answer, and the initiator cannot
 read the reply. A KEM ciphertext on a frame
 is exactly what makes it able to open a session (§4.4.1). The
@@ -153,8 +156,9 @@ The AEAD output `(nonce || ciphertext || tag)` uses:
 ## 5.4 Associated Data construction (AD)
 
 The AEAD MUST be called with an Associated Data buffer that binds the
-ciphertext to its session, parties, ratchet position, and protocol
-version. The current format is **AD version 3**, defined as:
+ciphertext to its session, parties, ratchet position and protocol
+version. Two versions exist. **AD version 4** covers the whole header;
+**AD version 3** covers part of it and is being retired (§5.4.1).
 
 ```
 AD_v3 ::=
@@ -166,110 +170,97 @@ AD_v3 ::=
     message_number      : u32 big-endian             (4 B)
     pq_message_epoch    : u32 big-endian             (4 B; Suite 4 only)
     pq_key_index        : u32 big-endian             (4 B; Suite 4 only)
+
+AD_v4 ::=
+    AD_v3 with ad_version = 4
+    prev_chain_length   : u32 big-endian             (4 B)
+    suite_id            : u16 big-endian             (2 B; flag bits stripped)
+    pq_field            : see below
+    identity_proof      : u16 big-endian length || bytes   (length 0 when absent)
+
+pq_field ::=
+    0x00                                                          -- no field
+  | 0x01 || epoch u32 BE || len u16 BE || ek                      -- EK proposal
+  | 0x02 || epoch u32 BE || ek_hash [u8; 8] || len u16 BE || ct   -- CT completion
 ```
 
-Total length with 32-character device ids: **117 bytes** without the PQ
-fields, **125 bytes** for Suite 4, which every current session uses (the
-retired Suite 3 bound only `pq_message_epoch` — one `u32` short of binding
-the key index at all). The session id is derived as
+With 32-character device ids the version 3 buffer is **125 bytes** on
+Suite 4, which every session uses. The session id is
 `HKDF(salt = x3dh_root, IKM = b"construct-session-id",
 info = b"Construct-SessionID-v2\x00" || min_id || 0x00 || max_id,
-L = 16)` over the same two device ids, and stored as hex
-(`construct-core/src/crypto/messaging/double_ratchet/mod.rs:278`-`:299`).
-The reference constructs encryption AD in
-`construct-core/src/crypto/messaging/double_ratchet/messaging.rs:317`-`:343`
-and decryption AD in `internals.rs:762`-`:793`.
+L = 16)` over the same two device ids, stored as hex.
 
-> **Corrected 2026-10-16.** Earlier revisions named the two fields
-> `sender_user_id` / `receiver_user_id`, 36-character server UUIDs, and gave
-> 125 / 133 bytes. The session layer has been keyed by device ids since
-> 2026-08-26 (§3.4); the field layout is unchanged, only the identifiers and
-> therefore the lengths.
+Version 4 exists because version 3 leaves four header fields outside the
+AEAD: the previous chain length, the suite, the PQ exchange field and the
+responder's identity proof. Anyone who could alter a frame in flight could
+change those and the message still opened. The sealed envelope
+([Chapter 8](./08-metadata-privacy.md)) already stops the relay from
+reaching them; version 4 makes the ratchet safe on its own.
 
-Order is normative. Each direction of a session computes its own AD —
-ENCRYPT uses `(local_id_sender, contact_id_receiver)`; DECRYPT
-uses `(contact_id_sender, local_id_receiver)` — the core's `local_user_id`
-and `contact_id`, both device ids — with the field
-positions swapped so the AD on each side matches:
+Order is normative. The sender's device id always comes first, whichever
+side computes the buffer:
 
 ```
-ENCRYPT side (Alice → Bob):
-    AD = 0x03 || alice_device_id || bob_device_id || session_id || ...
-
-DECRYPT side (Bob receiving from Alice):
-    AD = 0x03 || alice_device_id || bob_device_id || session_id || ...
+Alice → Bob, both sides:   AD = version || alice_device_id || bob_device_id || session_id || ...
 ```
 
-i.e. the "sender_id" position is always populated with the sender's
-device id regardless of which side is computing AD. A mismatch (e.g.
-one side passing a 36-character account UUID where the other passes the
-32-character device id) produces a different AD and an AEAD failure on
-every message, with no other symptom.
+A mismatch — one side passing a 36-character account UUID where the other
+passes the 32-character device id — gives a different AD and an AEAD
+failure on every message, with no other symptom.
 
-### 5.4.1 One AD version
+Reference: `construct-core/src/crypto/messaging/double_ratchet/mod.rs`
+(`AD_VERSION_LEGACY`, `AD_VERSION_HEADER`, `AD_SEND_DEFAULT`),
+`messaging.rs`, `internals.rs`.
 
-A receiver MUST decrypt with `AD_VERSION = 3` only. A message whose AD was
-built with version 2 does not open and is not retried
-(`construct-core/src/crypto/messaging/double_ratchet/internals.rs:727`-`:731`,
-`decrypt_with_key`; test `test_ad_v2_message_is_refused`).
+### 5.4.1 Which version is used
 
-> **Changed in construct-core 0.24.2 (2026-09-30).** Until then a failed
-> AEAD was retried once with `AD_VERSION = 2`, for messages in flight during
-> the v2 → v3 migration. Every session is PQXDH v2 since 2026-09-25 and every
-> PQXDH v2 writer uses AD v3, so the retry could no longer open anything
-> (`SEC-006`, resolved). This section kept prescribing the retry until
-> 2026-10-16.
+| Rule | |
+|---|---|
+| Reading | Bit `0x0800` of the wire `suite_id` says the frame is version 4; without it the frame is version 3. No other version opens, and a failed AEAD is never retried under another version. |
+| Writing | Version 4 once the peer has sent version 4 in this session; version 3 until then (`AD_SEND_DEFAULT = 3`). The highest version seen is part of the saved session state. |
+| Downgrade | A version 3 frame from a peer that has sent version 4 MUST be refused. |
+
+The rollout has three phases: every client reads version 4 (now), clients
+send version 4 from the first message, version 3 is removed.
 
 ## 5.5 Encryption (RatchetEncrypt)
 
 ```
 RatchetEncrypt(state, plaintext, peer_id):
-    1. padded = pkcs7_pad(plaintext, 255)        -- §5.7
-    2. (mk_dr, CKs') = KDF_CK(state.CKs)
-    3. state.CKs = CKs'
-    4. (pq_epoch, pq_index, pq_key) = pq_send_key(state)   -- §2.4; (0, 0, None) unless
-                                                            -- state.suite_id = 4 and an epoch has completed
+    1. padded = pkcs7_pad(plaintext, 255)                  -- §5.7
+    2. propose a new PQ epoch if the current one is 7 days old   -- §2.4
+    3. (pq_epoch, pq_index, pq_key) = pq_send_key(state)   -- §2.4; (0, 0, None) until
+                                                            -- the first epoch has completed
+    4. (mk_dr, CKs') = KDF_CK(state.CKs)
     5. mk = mix_pq_message_key(mk_dr, pq_key)
     6. message_number = state.Ns
-    7. state.Ns += 1
+    7. state.Ns += 1;  state.CKs = CKs'
     8. header = {
-           message_number  = message_number,
-           dh_public_key   = state.DHs.pub,
+           message_number    = message_number,
+           dh_public_key     = state.DHs.pub,
            prev_chain_length = state.PN,
-           suite_id        = state.suite_id,
-           kem_len         = 0,                -- non-handshake messages
-           otpk_id         = 0,
-           kyber_otpk_id   = 0,
+           suite_id          = state.suite_id,
+           handshake header  = while the peer has not replied (§4.3 Step 5),
        }
-    9. ad = build_ad(AD_VERSION_3, state.local_user_id,
-                     peer_id, state.session_id,
-                     state.DHs.pub, message_number,
-                     (pq_epoch, pq_index) if state.suite_id = 4)
-   10. (nonce, ct, tag) = AEAD-Encrypt(key = mk,
-                                       plaintext = padded,
+    9. ad = build_ad(version per §5.4.1, local_device_id, peer_device_id,
+                     state.session_id, header, pq_epoch, pq_index, pq field)
+   10. (nonce, ct, tag) = AEAD-Encrypt(key = mk, plaintext = padded,
                                        associated_data = ad)
    11. zeroise(mk_dr, mk, pq_key)
-   12. return wire_payload::pack(header, kem_ct = None,
-                                 sealed_box = nonce || ct || tag,
-                                 pq_message_epoch = pq_epoch,
-                                 pq_key_index = pq_index,
-                                 pq_ratchet_field = pending Suite 4 field, if any)
+   12. return wire_payload::pack(header, nonce || ct || tag, pq section)
 ```
 
-The reference uses `chacha20poly1305 0.10` for AEAD. The `nonce` is a
+The AEAD is ChaCha20-Poly1305. The `nonce` is a
 fresh 12-byte random per message; it is part of the AEAD output and
 MUST be transmitted alongside the ciphertext.
 
-Step 4, `pq_send_key`, advances the current epoch's send chain (§2.4) *before* the AEAD runs — a
+Step 3, `pq_send_key`, advances the current epoch's send chain (§2.4) *before* the AEAD runs — a
 message that is then never sent (dropped locally, app killed) leaves a gap in the chain that the
 receiver treats exactly like a skipped classical message, not as a state divergence.
 
 `mix_pq_message_key` (step 5) returns the Double Ratchet message key unchanged when `pq_key` is
-absent — no epoch has completed yet (`pq_epoch = pq_index = 0`), or the suite is not the PQ
-ratchet. Otherwise it derives `HKDF(salt = pq_key, IKM = mk_dr, info = b"construct-pqr-msg-v2",
-L = 32)`: the mix shape is unchanged from the retired Suite 3 (the PQ key is the HKDF salt); what
-changed is where `pq_key` comes from — the next key of the current epoch's send chain (§2.4), not
-a secret stored once per epoch. Reference: `mix_pq_message_key`, `pq_send_key`
+absent — no epoch has completed yet (`pq_epoch = pq_index = 0`). Otherwise it derives `HKDF(salt = pq_key, IKM = mk_dr, info = b"construct-pqr-msg-v2",
+L = 32)`, where `pq_key` is the next key of the current epoch's send chain (§2.4). Reference: `mix_pq_message_key`, `pq_send_key`
 (`construct-core/src/crypto/messaging/double_ratchet/internals.rs`).
 
 ## 5.6 DH ratchet step
@@ -301,7 +292,7 @@ chain alignment.
 ## 5.7 PKCS#7 padding (length-hiding)
 
 Plaintext MUST be padded to a multiple of 255 bytes using PKCS#7
-before AEAD-encryption. The padding length byte is itself part of the
+before AEAD-encryption; a plaintext above 65 536 bytes is refused. The padding length byte is itself part of the
 plaintext (verified during unpad). This hides the exact application
 plaintext length from a network observer, leaving only the bucket
 size (multiple of 255).
@@ -316,43 +307,50 @@ unpad would leak padding length through timing.
 
 ```
 RatchetDecrypt(state, wire_bytes, peer_id):
-    1. (header, kem_ct, framing) = wire_payload::unpack(wire_bytes)
+    1. header, frame = wire_payload::unpack(wire_bytes)
+    2. every 100th message: drop expired skipped keys      -- §5.8.2
+    3. snapshot = copy of everything below that can change
 
-    -- §5.8.1 DoS guards (MUST be enforced)
-    2. If header.message_number > state.Nr + MAX_MESSAGE_JUMP:
-           reject as DoS attempt
-    3. skipped = header.message_number - state.Nr
-       If skipped > MAX_SKIPPED_MESSAGES:
-           reject as DoS attempt
+    -- a message from a position already passed over
+    4. If MKSKIPPED holds (header.dh_public_key, header.message_number):
+           remove that key, AEAD-decrypt with it, commit the PQ field, return
 
-    -- DH ratchet check (skipped-key expiry: §5.8.2)
-    4. If header.dh_public_key != state.DHr:
-           SkipChainKeysUntil(state, header.prev_chain_length)
+    -- a second copy from a chain the ratchet has left
+    5. If header.dh_public_key is one of the left receiving chains
+       and header.message_number is below where that chain was read to:
+           error MESSAGE_KEY_CONSUMED                      -- a duplicate; nothing changed
+
+    6. guards                                              -- §5.8.1
+
+    7. If header.dh_public_key != state.DHr:
+           skip the old chain to header.prev_chain_length, keeping the keys
            DHRatchetStep(state, header.dh_public_key)
+       Else if header.message_number < state.Nr:
+           error MESSAGE_KEY_CONSUMED                      -- a duplicate on the current chain
 
-    -- Message key lookup (PQ chain retention: §5.8.3)
-    5. SkipChainKeysUntil(state, header.message_number)
-    6. (mk_dr, CKr') = KDF_CK(state.CKr)
-    7. state.CKr = CKr'
-    8. state.Nr += 1
-
-    -- AEAD decrypt (one AD version, §5.4.1)
-    9. pq_key = pq_receive_key(state, header.pq_message_epoch, header.pq_key_index)   -- §2.4, below
-   10. mk = mix_pq_message_key(mk_dr, pq_key)
-   11. ad = build_ad(AD_VERSION_3, peer_id, state.local_user_id,
-                     state.session_id, header.dh_public_key,
-                     header.message_number,
-                     (header.pq_message_epoch, header.pq_key_index) if state.suite_id = 4)
-   12. padded = AEAD-Decrypt(key = mk, ciphertext = framing,
-                             associated_data = ad)    -- failure: restore snapshot, error
-   13. commit Suite 4 PQ field only after authenticated decrypt succeeds
-   14. zeroise(mk_dr, mk, pq_key)
-   15. plaintext = pkcs7_unpad(padded)
-   16. return plaintext                               -- a KNST frame, §5.8.4
+    8. skip the current chain to header.message_number, keeping the keys
+    9. (mk_dr, CKr') = KDF_CK(state.CKr);  state.CKr = CKr';  state.Nr += 1
+   10. pq_key = pq_receive_key(state, header.pq_message_epoch, header.pq_key_index)
+   11. mk = mix_pq_message_key(mk_dr, pq_key)
+   12. ad = build_ad(version per §5.4.1, peer_device_id, local_device_id, ...)
+   13. padded = AEAD-Decrypt(key = mk, frame, associated_data = ad)
+           -- failure: restore the snapshot, return the error
+   14. commit the PQ exchange field; drop our own handshake header (the peer has replied)
+   15. zeroise(mk_dr, mk, pq_key)
+   16. return pkcs7_unpad(padded)                          -- a KNST frame, §5.8.4
 ```
 
-**`pq_receive_key(state, epoch, index)`** (step 9; suite 4, `epoch != 0`) is the PQ counterpart of
-the classical chain-skip in step 5, and is where the new forward secrecy actually lives:
+Step 4 comes before the DH ratchet check on purpose. A late message from an
+earlier chain names that chain's DH key, so it also looks like a new key. An
+implementation that stepped the ratchet first would overwrite the live state
+with keys the peer never derived, and the stored key would then open the
+message, so the damage would be kept.
+
+A failed decryption changes nothing: every mutation is undone from the
+snapshot, so a forged frame consumes no key.
+
+**`pq_receive_key(state, epoch, index)`** (step 10, for `epoch != 0`) is the PQ counterpart of
+the classical chain-skip in step 8:
 
 1. If `(epoch, index)` is a kept PQ skipped key, remove and return it.
 2. Otherwise locate `epoch`'s chain: the current epoch, the previous one
@@ -372,62 +370,63 @@ the classical chain-skip in step 5, and is where the new forward secrecy actuall
 For `epoch = 0` (no PQ epoch completed yet), `pq_receive_key` returns no key, and a non-zero
 `index` is itself an error — a frame cannot name a key index without naming its epoch. Every
 mutation this makes (the chain's position, any newly kept skipped keys) is covered by the same
-decrypt-snapshot rollback as the classical chain: if the AEAD in step 12 ultimately fails, the
-snapshot taken before decryption began is restored, so a forged or tampered `pq_key_index`
+decrypt-snapshot rollback as the classical chain, so a forged or tampered `pq_key_index`
 consumes nothing. Reference: `pq_receive_key`, `pq_chain_step`
 (`construct-core/src/crypto/messaging/double_ratchet/internals.rs`).
 
 For Suite 4, a carried EK/CT field is processed only after the carrier
-message has authenticated and decrypted successfully (step 13). A well-formed but
+message has authenticated and decrypted successfully (step 14). A well-formed but
 cryptographically unusable EK/CT field is ignored for PQ state and MUST
 NOT roll back already delivered classical plaintext; an invalid wire
 encoding is rejected by `wire_payload::unpack` (Appendix A §A.4).
 
 ### 5.8.1 Mandatory DoS guards
 
-| Constant | Default | Source |
-|---|---|---|
-| `MAX_SKIPPED_MESSAGES` | 1000 | `construct-core/src/config.rs:143` |
-| `MAX_MESSAGE_JUMP` | 2000 | `construct-core/src/config.rs:144` |
-| `MAX_SKIPPED_MESSAGE_AGE_SECONDS` | 604800 (7 days) | `:145` |
+| Constant | Value |
+|---|---|
+| `MAX_MESSAGE_JUMP` | 2000 |
+| `MAX_SKIPPED_MESSAGES` | 1000 |
+| `MAX_SKIPPED_MESSAGE_AGE_SECONDS` | 604800 (7 days) |
 
-A message that violates any of these MUST be rejected without
-performing the AEAD operation. Otherwise an attacker can force the
-receiver to derive an arbitrary number of skipped message keys (CPU /
-memory DoS) by spoofing a header with a giant `message_number`.
+Source: `construct-core/src/limits.rs`. They are constants, not settings.
 
-### 5.8.2 Skipped message key cleanup
+Before deriving any key, a receiver MUST refuse:
 
-Skipped message keys (`MKSKIPPED`) MUST be expired:
+- on the current chain, a `message_number` above `Nr + MAX_MESSAGE_JUMP`;
+- on a new DH key, a `message_number` above `MAX_MESSAGE_JUMP` (the new chain
+  starts at 0) or a `prev_chain_length` above `Nr + MAX_MESSAGE_JUMP` (the old
+  chain is walked to there).
 
-- By count: oldest first when `len(MKSKIPPED) > MAX_SKIPPED_MESSAGES`.
-- By age: any key older than `MAX_SKIPPED_MESSAGE_AGE_SECONDS`.
-- By DH ratchet: keys belonging to a chain older than `state.DHr − 2`
-  ratchet steps SHOULD be evicted.
+`prev_chain_length` is checked only when the DH key is new. It stays the same for
+the sender's whole chain, so checking it on every message would refuse everything
+that follows a long chain.
 
-### 5.8.3 PQ ratchet retention (Suite 4)
+Without the guards a header with a giant number makes the receiver derive that many
+keys.
 
-| Constant | Value | Source |
-|---|---|---|
-| `PQ_CHAIN_RETENTION` | 2 (the current epoch and the one before it) | `construct-core/src/crypto/messaging/double_ratchet/mod.rs` |
-| PQ skipped-key bounds | shared with `MKSKIPPED`: `MAX_SKIPPED_MESSAGES` (1000), `MAX_MESSAGE_JUMP` (2000), `MAX_SKIPPED_MESSAGE_AGE_SECONDS` (7 days) | §5.8.1 |
+### 5.8.2 Skipped message keys
 
-Only the current epoch keeps a **send** chain: when a newer epoch starts sending, an older epoch's
-send chain (if it still had one) is erased outright — nothing is ever written on it again. Its
-**receive** chain is kept one epoch longer, so a message sent just before the peer switched epochs
-still decrypts; beyond `PQ_CHAIN_RETENTION` the whole epoch — chain and any of its still-kept
-skipped keys — is dropped.
+Keys passed over are kept for messages that arrive late. The store never refuses a
+message because it is full; it drops its oldest keys to make room, so at most
+`MAX_SKIPPED_MESSAGES` are held. On every 100th received message, keys older than
+`MAX_SKIPPED_MESSAGE_AGE_SECONDS` are dropped. The PQ chain keys (`pq_skipped_keys`)
+are held under the same bounds.
 
-This replaces the retired Suite 3's `PQ_EPOCH_RETENTION = 4` stored epoch secrets, and is the
-answer to `PQR-4` (Chapter 7 §7.3): the bound on how far out of order a PQ-ratchet message can
-arrive and still decrypt is now the same skipped-key window the classical half already uses, not
-an independently-sized epoch count. A message naming an epoch outside this window is a hard
-decrypt error, by the same no-silent-downgrade rule as an unknown epoch (§5.8, step 9).
+### 5.8.3 PQ ratchet retention
+
+`PQ_CHAIN_RETENTION = 2`: the current epoch and the one before it
+(`construct-core/src/crypto/messaging/double_ratchet/mod.rs`).
+
+Only the current epoch keeps a **send** chain: when a newer epoch starts sending, the older
+epoch's send chain is erased. Its **receive** chain is kept one epoch longer, so a message sent
+just before the peer switched still decrypts. Beyond `PQ_CHAIN_RETENTION` the whole epoch is
+dropped. A message naming an epoch outside this window is a hard decrypt error, unless its key
+was kept as a skipped one.
 
 ### 5.8.4 The plaintext frame (KNST) and what a decrypted message is
 
 What the ratchet encrypts (before padding, §5.7) is a **KNST frame**: a
-30-byte header and a body (`construct-core/src/knst.rs:1`-`:13`).
+30-byte header and a body (`construct-core/src/knst.rs`).
 
 ```text
 [0..4]   magic "KNST"
@@ -442,32 +441,30 @@ What the ratchet encrypts (before padding, §5.7) is a **KNST frame**: a
 
 A body is split into frames of at most 3 770 bytes (`CHUNK_PAYLOAD_SIZE`),
 at most 256 frames (`MAX_CHUNKS`); a body that needs more is refused, not
-truncated, and an empty body is one frame (`encode_chunks`, `knst.rs:132`).
-A control payload is always one frame (`frame_whole`, `:125`). Since
-construct-core 0.31.0 (2026-10-02) the core writes and parses the frame
-for every client (UDL `knst_encode_chunks`, `knst_frame_whole`,
-`knst_parse`); before that each client did so by hand. The byte layout is
+truncated, and an empty body is one frame. A control payload is always one
+frame. The core writes and parses the frame for every client (UDL
+`knst_encode_chunks`, `knst_frame_whole`, `knst_parse`); the byte layout is
 pinned by `construct-protos/conformance/knst_frame.json`. Reassembling a
-chunked body is still the client's.
+chunked body is the client's.
 
 **Byte 5 is the authority for what a sealed message is.** A sealed
 envelope's outer type is generic (Chapter 8 §8.2), so a receiver MUST
 classify a decrypted message by the frame's byte 5, not by the envelope.
 The core does, in this order (`decrypted_kind`,
-`construct-core/src/orchestration/orchestrator.rs:3097`):
+`construct-core/src/orchestration/orchestrator/mod.rs`):
 
 1. A single-frame control frame (`total_chunks = 1`, length within the
    payload) whose byte 5 is 12 is a **call signal**: action
-   `CallSignalDecrypted` with the frame's body (construct-core 0.29.0).
+   `CallSignalDecrypted` with the frame's body.
 2. A single-frame control frame whose byte 5 is in the **silent control
    set** is action `ControlFrameDecrypted { content_type, body }`: never a
-   chat message, no notification, nothing for the transcript (0.30.0).
+   chat message, no notification, nothing for the transcript.
 3. An identified envelope of type 12 with an unframed body is a call signal.
 4. Anything else is a message, announced unless its type is 13 or 14.
 
 A frame that claims a control type but is one chunk of several is not
 taken for a control frame. The silent control set
-(`SILENT_CONTROL_TYPES`, `knst.rs:38`) is pinned by a test to the
+(`SILENT_CONTROL_TYPES`, `knst.rs`) is pinned by a test to the
 cross-client table `construct-protos/conformance/knst_content_types.json`:
 
 | Byte 5 | Name | Note |
@@ -475,29 +472,27 @@ cross-client table `construct-protos/conformance/knst_content_types.json`:
 | 12 | `CALL_SIGNAL` | its own action, `CallSignalDecrypted` |
 | 13 | `HEARTBEAT` | |
 | 14 | `DELIVERY_RECEIPT` | |
-| 25, 26 | `SESSION_PING`, `SESSION_READY` | retired since 2026-09-27 — nothing sends them; still classified silent, so a frame of either never becomes a chat message |
-| 27 | `CONTACT_CARD` | |
-| 29 | `PROFILE` | |
-| 30 | `READ_SYNC` | construct-core 0.48.1; **own devices only** |
+| 25, 26 | `SESSION_PING`, `SESSION_READY` | retired, nothing sends them; still classified silent, so a frame of either never becomes a chat message |
+| 27 | `CONTACT_CARD` | [Chapter 15](./15-contacts-and-invites.md) |
+| 29 | `PROFILE` | [Chapter 15](./15-contacts-and-invites.md) |
+| 30 | `READ_SYNC` | **own devices only**, [Chapter 14](./14-own-devices.md) |
 
 **READ_SYNC (30)** carries how far the reader has read each chat, from one
 of a user's devices to its others. A client MUST NOT address it to a
 contact, and a receiver MUST drop one that did not come from its own
 account (`own_devices_only` in the table). The core classifies the frame
-as silent; the own-account check is the client's (`construct-ios`
-`Services/Messaging/MessageRouter.swift:1665`-`:1671`). Before
-construct-core 0.48.1 a frame of type 30 read as a message.
+as silent; the own-account check is the client's.
 
 **Decrypted text the core no longer needs is wiped.** When only a control
 frame's body leaves the core, the whole decrypted frame is zeroised rather
-than merely freed (`take_frame_body`, `orchestrator.rs:3117`), and the
-notification peek below zeroises what it decrypted as soon as it has
-classified it (`peek_verdict`, `:163`), since construct-core 0.45.1. Text
+than merely freed (`take_frame_body`), and the notification peek below
+zeroises what it decrypted as soon as it has classified it
+(`peek_verdict`). Text
 handed to the platform (`MessageDecrypted`, the notification preview)
 leaves through the FFI; its buffers are the binding's and the client's.
 
-**A view that acts on nothing** (`NotificationPeek`, construct-core
-0.44.0; `construct-core/src/construct_core.udl:909`-`:937`). A notification
+**A view that acts on nothing** (`NotificationPeek`,
+`construct-core/src/construct_core.udl`). A notification
 extension runs before an alert is shown and may ask the core what a sealed
 delivery is, without changing anything: it is built from the key record and
 the saved orchestrator state, fetches session states by device through a
@@ -519,8 +514,8 @@ replaced state is **kept**, not dropped
 
 | Constant | Value | Source |
 |---|---|---|
-| `MAX_PREVIOUS_STATES` | 3 per peer device, oldest dropped first | `session_lifecycle.rs:29` |
-| `PREVIOUS_STATE_TTL_SECONDS` | 604800 (7 days) from the moment it was replaced | `session_lifecycle.rs:37` |
+| `MAX_PREVIOUS_STATES` | 3 per peer device, oldest dropped first | `session_lifecycle.rs` |
+| `PREVIOUS_STATE_TTL_SECONDS` | 604800 (7 days) from the moment it was replaced | `session_lifecycle.rs` |
 
 Receiving:
 
@@ -555,15 +550,10 @@ writer. There is no END_SESSION, heal or session-reset message: the error names 
 unread message was written on, so the writer can act on exactly that state and a stale error
 does nothing.
 
-> **Changed 2026-09-28.** Until then the receiver sent END_SESSION (content type 21), which named
-> no state, and both sides rationed it with time windows, cooldowns and retry budgets because a
-> redelivered or reordered one could not be told from a live one. Type 21 is retired; a receiver
-> acknowledges and ignores it.
-
 ### 5.10.1 Payload
 
 Content type 28 (`CONTENT_TYPE_DECRYPTION_ERROR`). Plaintext, fixed length 131 bytes
-(`construct-core/src/orchestration/decryption_error.rs`):
+(`construct-core/src/crypto/decryption_error.rs`):
 
 ```
 version      : u8 = 1
@@ -575,11 +565,12 @@ zero padding to 131 bytes
 ```
 
 The plaintext is sealed to the writer's X25519 identity key — the key its sender certificate
-named — with the sealed-box construction of §8, under the domain salt
+named — with the sealed-box construction of [Chapter 8](./08-metadata-privacy.md), under the domain salt
 `b"ConstructDECRYPTERR-v1"`, distinct from the sender-certificate box so that neither box can be
 passed off as the other. The sealed box is 191 bytes whatever the id length. It cannot be
 ratchet-encrypted: the ratchet is what failed. It travels as a sealed envelope whose inner
-content type is 28, the one type an outer `SealedInner` may name (§8).
+content type is 28. An error about a message that came in a session envelope goes back in a
+session envelope instead, and is then indistinguishable from a message to the server.
 
 An unsealed message carries no certificate, so no error can be addressed for it; none is sent.
 
@@ -607,7 +598,7 @@ with **that** device acts. That key travels only in the header of the unread mes
 envelope the relay cannot open, so the relay, a stranger, or a peer naming another device cannot
 produce a matching one; a made-up key, a right key filed under another device, a replay of an
 error already answered, and a burst of copies each draw at most the one retire and one resend of
-the table above (construct-core `orchestrator.rs`, `pqxdh_v2_tests`: `a_made_up_ratchet_key_retires_nothing_and_opens_nothing`,
+the table above (tests in construct-core `orchestration/orchestrator/pqxdh_v2_tests/`: `a_made_up_ratchet_key_retires_nothing_and_opens_nothing`,
 `a_boxed_error_with_the_right_key_filed_under_another_device_does_nothing`,
 `a_replayed_error_retires_nothing_more_and_resends_nothing_more`,
 `a_burst_of_one_error_draws_one_retire_and_one_resend`,
@@ -620,22 +611,19 @@ error was built, so a redelivery is a duplicate and produces no second error.
 
 An error is sealed only to a writer the server vouches for: the unread message's sender
 certificate MUST pass `identity_for_opening` against the server keys held, and its key MUST
-derive to the device the message was filed under (`Orchestrator::vouched_writer`,
-construct-core 0.20.1). Otherwise no error is sent and the message is not recorded, so the same
+derive to the device the message was filed under (`vouched_writer`,
+`construct-core/src/orchestration/orchestrator/events.rs`). Otherwise no error is sent and the message is not recorded, so the same
 message arriving with an honest certificate is still answered. Anyone who knows the recipient's
 public identity key can seal an envelope to it; without this check an unsigned certificate
-would make the recipient answer a stranger's claim, to a device the stranger named. Until
-construct-core 0.20.1 the check was applied only on the failed-open path (`DE-1`).
+would make the recipient answer a stranger's claim, to a device the stranger named.
 
 When a receiving open fails because the named OPK or Kyber prekey is gone (§4.4.3), the
 error carries `PrekeyUnavailable`.
 
-What the relay learns: both shipping clients send the error on the authenticated `SendMessage`
-path with the payload inside `SealedInner` — the same path END_SESSION used — so the relay learns
-that this account sent that account a control envelope, as it did for END_SESSION. It no longer
-sees a 1024-byte pad whose size identified the kind; the error box has a fixed 191-byte size.
-Moving session control to the unauthenticated `SendSealedMessage` path is part of the open item
-on sealed control traffic (Chapter 7).
+The error leaves by `SendSealedMessage`, the same call without an account that carries messages
+([Chapter 8](./08-metadata-privacy.md)). An error in a session envelope looks like any other
+message to the server. An error about a first message the recipient could not read is the boxed
+form: the server sees a sealed delivery of inner type 28, and not from whom.
 
 ## 5.11 Security properties (informal)
 
@@ -650,14 +638,14 @@ The Double Ratchet, applied as above, provides:
   `t`, followed by *no further active attack*, leaves the attacker
   unable to decrypt messages from time `t + Δ` once a single DH ratchet
   step has completed (typically one round-trip).
-- **Replay resistance**: a replayed ciphertext fails the AEAD check
-  on the second receive (because `mk` has been zeroised) and also
-  fails application-layer ACK dedup.
+- **Replay resistance**: a replayed ciphertext finds its message key
+  already spent and is reported as a duplicate, and is also caught by
+  message-id deduplication.
 
-A formal proof against a specified adversary is **not** part of this
-specification. The reference implementation is intended to be amenable
-to formal verification (Kani / Prusti); that work is planned but not
-done.
+There is no formal proof of the ratchet. What is checked by machine: Kani proofs of the padding,
+the suite identifiers, the wire-payload parser, the device identifiers
+(`construct-core/src/proofs/`) and the recovery shares, and fuzz targets for the decoders
+(`construct-core/fuzz/`).
 
 ## 5.12 References
 
@@ -667,7 +655,8 @@ done.
   - `construct-core/src/wire_payload.rs`
   - `construct-core/src/knst.rs` (plaintext frame)
   - `construct-core/src/orchestration/session_lifecycle.rs` (previous states)
-  - `construct-core/src/orchestration/decryption_error.rs`
+  - `construct-core/src/crypto/decryption_error.rs`
+  - `construct-core/src/limits.rs`
   - `construct-core/src/traffic_protection/padding.rs`
 - Original design: Perrin & Marlinspike, *The Double Ratchet Algorithm*,
   <https://signal.org/docs/specifications/doubleratchet/>.

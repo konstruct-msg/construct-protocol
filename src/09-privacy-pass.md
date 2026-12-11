@@ -1,29 +1,68 @@
-# Anti-Abuse: Privacy Pass Tokens
+# Anti-Abuse: Intake Tags and Privacy Pass Tokens
 
-Sealed sender ([Chapter 8](./08-metadata-privacy.md)) removes the sender's
-identity from what a server can read. That also removes the server's usual
-per-sender abuse lever: it can no longer rate-limit "this account is
-flooding" because it does not know which account sent a sealed message.
-Konstruct restores an abuse lever **without** re-introducing an identity —
-anonymous, single-use **Privacy Pass** tokens. This chapter specifies the
-verifiable Oblivious Pseudo-Random Function (VOPRF) they are built on, the
-issuance and redemption flows, and — the security-critical part — the
-zero-knowledge proof that stops a *malicious* issuer from turning the tokens
-themselves into a de-anonymising tag.
+Sealed sender ([Chapter 8](./08-metadata-privacy.md)) removes the sender from
+what a server can read, and with it the usual defence against abuse: a server
+cannot limit an account it cannot see. Konstruct puts two credentials in its
+place. Neither says who is sending.
+
+| | Intake tag | Privacy Pass token |
+|---|---|---|
+| Who uses it | someone the recipient already talks to | everyone else: strangers, first contact |
+| What it says | "the recipient vouched for whoever sent this" | "some account of this server, rate-limited when it got this, spends one" |
+| Who issues it | the recipient | the server |
+| Spent? | no; the same tag works all day | once |
+
+A sealed envelope carries a tag when the sender holds the recipient's intake
+key, and a token otherwise.
+
+## 9.0 Intake tags
+
+Every account has an **intake key**: 32 random bytes, the same on all its
+devices. An account gives the key to each contact inside an encrypted contact
+card ([Chapter 15](./15-contacts-and-invites.md)).
+
+```
+epoch      = floor(unix_seconds / 86400)                       // one UTC day
+intake_tag = HMAC-SHA256(intake_key,
+               "knst-intake-v1" ‖ 0x00 ‖ recipient account ‖ 0x00 ‖ epoch_be64)[0..16]
+```
+
+1. The recipient publishes its own tags for the next seven days
+   (`PublishIntakeTags`).
+2. A sender computes the same tag and puts it in the envelope, sealed to the
+   server's X25519 key (`SealedInner.intake_tag_sealed`).
+3. The server compares it with the published ones, for today and the day
+   before. It never holds an intake key and cannot compute a tag.
+
+Rules:
+
+- The tag is **per recipient, never per pair**: all contacts of one recipient
+  present the same bytes, so the server cannot tell them apart.
+- A wrong or unreadable tag MUST count as no tag, never as a reason to refuse. A
+  clock that is an hour behind then costs a token, not a message.
+- A key has a **generation** number. A higher generation replaces a lower one. A
+  publish with a lower generation than the server holds is refused, so a device
+  restored from an old state cannot bring back a key the account has retired.
+- Blocking someone rotates the key: a new one goes to every remaining contact.
+  The blocked person still holds the old key, which no longer opens anything.
+
+Reference: core `src/intake.rs`, `rules/src/intake.rs`; server
+`messaging-service/src/intake.rs`.
+
+The rest of this chapter is about tokens.
 
 ## 9.1 Design requirement
 
-A token must satisfy two properties at once:
+A token must be at once:
 
-- **Unlinkable**: the server that *redeems* a token cannot connect it to the
-  issuance event that minted it, nor to the account that requested it.
-- **Unforgeable & one-time**: only the server's secret issuer key can mint a
-  valid token, and each token spends exactly once.
+- **Unlinkable**: the server that redeems it cannot connect it to the moment
+  it was issued or to the account it was issued to.
+- **Unforgeable and one-time**: only the server's secret key can make one, and
+  each spends once.
 
-A blind VOPRF gives both: the client blinds its token material before
-issuance, so the issuer signs something it cannot read; the client then
-unblinds to a value only it holds; redemption re-derives and checks that
-value. Double-spend is caught by a server-side seen-set.
+A blind verifiable pseudo-random function (VOPRF) gives both. The client
+blinds its material before sending it, so the issuer evaluates something it
+cannot recognise later; the client unblinds the answer.
 
 ## 9.2 The VOPRF construction
 
@@ -43,8 +82,8 @@ Client unblind:   N = r⁻¹·Z = k·T
 Token:            token = HKDF-SHA512( compress(N) ‖ nonce, info="ConstructPP-v1" )[0..32]
 ```
 
-The client stores `(token, nonce)` in a local wallet and later presents the
-pair when spending. At redemption the server recomputes the same value from
+The core keeps `(token, nonce)` in a wallet and presents the pair when
+spending. At redemption the server recomputes the same value from
 `nonce` and its own `k`:
 
 ```
@@ -52,67 +91,61 @@ verify:  N' = k·H(nonce);   token' = HKDF-SHA512( compress(N') ‖ nonce, "Cons
          accept iff constant_time_eq(token, token')
 ```
 
-Reference: redemption `verify_token`
-(`construct-crypto/src/privacy_pass.rs:216`); token derivation
-`derive_token` (`:200`); the `k` is `from_bytes_mod_order`-reduced
-identically on both sides (`:213` comment) — a mismatch there issues fine
-but fails every redemption.
+Both sides reduce `k` with `from_bytes_mod_order`; a side that reduced it
+differently would issue tokens that never redeem.
 
-## 9.3 Issuance and issuance caps
+Reference: server `construct-crypto/src/privacy_pass.rs` (`verify_token`); core
+`src/crypto/privacy_pass/`.
 
-Tokens are minted by identity-service `issue_tokens`
-(`identity-service/src/main.rs:1150`). The request carries the blinded
-points `Bᵢ`; the response returns the evaluations `Zᵢ = k·Bᵢ`, the issuer
-commitment `K` (`server_pubkey`, proto field 2), the batched DLEQ proof
-(field 3), and `issuer_key_version` (field 4). Because the points are
-blinded, the issuer cannot read the token material it signs.
+## 9.3 Issuance and the wallet
 
-Anti-abuse at issuance is an **age-tiered per-account hourly cap**
-(`effective_issuance_cap`, `identity-service/src/main.rs:59`, applied
-`:1195`): a young account (below `TOKEN_ISSUANCE_MATURITY_HOURS`, default
-24 h) is capped at `TOKEN_ISSUANCE_YOUNG_MAX_PER_HOUR` (default 30); a
-matured account at `TOKEN_ISSUANCE_MAX_PER_HOUR` (default 120). An
-account-age lookup failure fails safe to the young cap. The client wallet
-tops up reactively toward the cap as it spends and bootstraps an initial
-batch at registration.
+`AuthService.IssueTokens` (`identity-service/src/auth_rpc.rs`) takes the blinded
+points `Bᵢ` and returns the evaluations `Zᵢ = k·Bᵢ`, the issuer commitment `K`,
+its version, and a proof (§9.5). It is an authenticated call: the server knows
+who asks for tokens, and cannot tell later which tokens those were.
 
-## 9.4 Redemption, double-spend, and policy
+Issuance is where abuse is limited: **120 tokens an hour per account, 30 for an
+account younger than 24 hours**. If the account's age cannot be read, the lower
+cap applies.
 
-A sealed send MAY carry the spent token in `SealedInner.token_nonce` /
-`SealedInner.token_bytes` ([Chapter 8 §8.2](./08-metadata-privacy.md)). The
-token bytes are themselves sealed to the destination server's X25519 key
-(`open_sealed_token_bytes`, `construct-crypto/src/privacy_pass.rs:149`;
-client seals with the key delivered over the authenticated
-`GetSenderCertificateResponse`), so a relay operator cannot read the spent
-token in transit.
+The wallet lives in the core (`src/crypto/privacy_pass/wallet.rs`). A client
+hands it the server's answer and, to spend, the server's key; the core returns a
+token already sealed to that key. An unsealed token never leaves the core. When
+to ask for more is a shared rule (`rules/src/privacy_pass.rs`): batches of 20, at
+least 90 seconds apart, kept at about 120.
 
-The server redeems via `redeem_token_checked`
-(`messaging-service/src/token_redeem.rs:108`), which runs `verify_token` and a
-single-use check (a Redis seen-set keyed by the token, `SET NX`). Outcomes
-map to a typed `TokenRejected` error (`envelope.rs:18`) with a
-`FAILED_PRECONDITION "privacy_pass:{label}"` status (labels:
-`missing_token` / `invalid_token` / `double_spent` / `decrypt_failed` / …).
+## 9.4 Redemption and policy
 
-Enforcement is governed by `MSG_STEALTH_TOKEN_POLICY`
-(`envelope.rs:173`, `token_gate_action`), a three-way switch:
+`SealedInner` carries `token_nonce`, the sealed `token_bytes` and
+`token_spend_id`. The server unseals the token, recomputes it from the nonce, and
+records the nonce as spent for 30 days.
+
+**One token pays for one message, not one envelope.** A long message goes as up
+to 256 envelopes. All carry the same random 32-byte `token_spend_id`, the first
+also a token; the server accepts the rest for two hours. The id is bound to the
+recipient on the server's side, or one token would pay for 256 people.
+
+What a failed check does is the server's setting `MSG_STEALTH_TOKEN_POLICY`:
 
 | Policy | Behaviour |
 |---|---|
-| `off` | tokens ignored. |
-| `warn` | **current production** — tokens verified and the result logged, but a bad/absent token does **not** block delivery. Anti-abuse degraded, anonymity intact. |
-| `enforce` | a bad/absent token fails the send with the typed error. **Deferred past 1.0** (§9.6). |
+| `off` | Nothing is checked. |
+| `warn` | **Production today.** Checked and counted; the message is delivered either way. |
+| `enforce` | A missing or bad token fails the send with `FAILED_PRECONDITION "privacy_pass:<label>"`: `missing_token`, `invalid_token`, `double_spent`, `decrypt_failed`, `unit_exhausted`, or `not_configured` (the server has no issuer key). An outage of the server's store does not refuse: the message is delivered unchecked. |
 
-The client's response to an `enforce` rejection is **never** to fall back to
-an identified send — it force-replenishes the wallet, rebuilds the sealed
-envelope with a fresh token, and retries the sealed path once
-(`StealthSendRecovery.swift`; the [Chapter 8 §8.4](./08-metadata-privacy.md#84-always-on-scope-and-the-fail-closed-invariant)
-fail-closed invariant). A server that could force identified sends by
-rejecting tokens could otherwise deanonymise on demand.
+`enforce` will be turned on when the share of `missing_token` from current
+clients is small enough.
+
+On a refusal a client MUST NOT send the message identified
+([Chapter 8 §8.4](./08-metadata-privacy.md#84-always-on-scope-and-the-fail-closed-invariant)).
+It asks for tokens, seals the message again with a fresh one, and retries once; a
+server that could force identified sends by refusing tokens could find out who
+writes to whom on demand.
 
 ## 9.5 Verifiable issuance — batched DLEQ
 
-Blinding hides the token from an *honest-but-curious* issuer. It does **not**
-by itself stop a *malicious* issuer from a **key-tagging** attack: a
+Blinding hides the token from an issuer that follows the protocol. It does **not**
+stop one that does not from a **key-tagging** attack: a
 compromised server could evaluate a targeted user under a unique per-user
 secret `kᵤ` while still publishing `K = k·G`, silently marking that user's
 tokens so they de-anonymise the sealed sender at redemption.
@@ -123,17 +156,16 @@ evaluated with the *same* scalar `k` whose commitment `K = k·G` is published.
 A per-user `kᵤ` produces a proof that **fails**, so the client rejects the
 tokens instead of unknowingly carrying a tag.
 
-The commitment is published at `/.well-known/construct-server` as
-`token_issuer_public` (= `K`) and `token_issuer_key_version`. The client
-**pins** `K` per version and verifies each response's proof against the
-*pinned* `K` — it must **not** trust the `server_pubkey` echoed in the
-response as the commitment, which would defeat the purpose.
+The expected `K` is **pinned in the core** by version (`ISSUER_PINS`,
+`src/crypto/privacy_pass/wallet.rs`). A batch of a pinned version without a valid
+proof against the pin is refused. The `server_pubkey` in the answer is not
+trusted: that is the value an attacker would choose. The server also publishes
+`K` at `/.well-known/construct-server` (`token_issuer_public`). A batch of a
+version the core does not know is accepted unchecked, so that a key rotated ahead
+of an app release does not stop issuance.
 
-The transcript is a **client-parity contract** — iOS and Android reimplement
-verification byte-for-byte; any change is a flag-day break (bump the domain
-string). Full spec: construct-docs `cryptocore/privacy-pass-dleq-v1.md`;
-reference `construct-crypto/src/privacy_pass.rs` (`DLEQ_DOMAIN:195`,
-`issuer_public_key:221`, `generate_dleq_proof:274`, `verify_dleq_proof:313`).
+The transcript, byte for byte (any change needs a new domain string). Server:
+`construct-crypto/src/privacy_pass.rs`; core: `src/crypto/privacy_pass/mod.rs`.
 
 - `DOMAIN = "ConstructPP-DLEQ-v1"` (ASCII, 19 bytes). Context tags: `0x00`
   seed, `0x01` coefficient, `0x02` nonce, `0x03` challenge.
@@ -161,42 +193,25 @@ Verify (client / auditor):
 The deterministic nonce `t = H(DOMAIN ‖ 0x02 ‖ k ‖ M ‖ Zc)` binds the secret
 `k` and the statement `(M, Zc)` (which never repeats across distinct
 batches), so no RNG is used and there is no nonce-reuse-leaks-`k` failure
-mode. A known-answer test vector pins the whole transcript
-(`privacy_pass::tests::dleq_kat_vector`; proof prefix
-`a5fc4353…`).
+mode. A known-answer test on each side pins the whole transcript.
 
-## 9.6 Status and honest limits
+## 9.6 Limits
 
-| Piece | Status |
-|---|---|
-| VOPRF issuance + redemption (`verify_token`) | **Implemented**, in production. |
-| Age-tiered issuance cap | **Implemented** (`identity-service/src/main.rs:59`). |
-| Token enforcement (`MSG_STEALTH_TOKEN_POLICY`) | **`warn`** in production; `enforce` **deferred past 1.0**. |
-| DLEQ proof — server issuance | **Implemented** (`construct-crypto/src/privacy_pass.rs`). |
-| DLEQ verification — client (iOS pinned `K` v1) | **Implemented** and device-confirmed. |
-| Well-known publication of `token_issuer_public` | Operational step to fully activate client pinning across versions. |
-
-**Claim boundary.** Until token *enforcement* is on `enforce` **and** every
-client hard-verifies the DLEQ against a pinned commitment, Konstruct claims
-sender-unlinkability against an **honest-but-curious** server, not against a
-**malicious/compromised** one. The DLEQ machinery is what upgrades that
-claim; it is shipped on the server and verified on iOS, but the end-to-end
-guarantee is only load-bearing once `enforce` relies on it. Marketing and
-threat-model text must not over-claim past this line — see
-[Threat Model](./01-threat-model.md).
+- **Under `warn`, anonymity holds and the spam limit does not.** Someone who
+  strips the token out of their client can still send. The per-address limit on
+  the sealed call ([Chapter 8 §8.6](./08-metadata-privacy.md#86-connection-layer-metadata-ip-minimisation))
+  still applies.
+- **The issuer knows who asked for tokens and when.** It does not know which
+  tokens those became. Asking for tokens right before spending one would let it
+  guess by time; the wallet keeps a stock for that reason.
+- **An unknown issuer key version is not checked** (§9.5). A server could use
+  this to mark tokens with a new version number. The core logs it.
 
 ## 9.7 References
 
-- `construct-crypto/src/privacy_pass.rs` — VOPRF (`verify_token:216`,
-  `derive_token:200`, `open_sealed_token_bytes:149`) and DLEQ
-  (`DLEQ_DOMAIN:237`, `issuer_public_key:263`, `generate_dleq_proof:316`,
-  `verify_dleq_proof:355`).
-- `identity-service/src/main.rs` — issuance (`issue_tokens:1150`) and caps
-  (`effective_issuance_cap:59`).
-- `messaging-service/src/token_redeem.rs` — redemption
-  (`redeem_token_checked:108`); `messaging-service/src/envelope.rs` — policy
-  (`TokenRejected:18`, policy switch `token_gate_action:173`).
-- Client (`construct-ios`): `BlindTokenService`, `StealthSendRecovery.swift`.
-- Contract / rationale (construct-docs): `cryptocore/privacy-pass-dleq-v1.md`;
-  `decisions/stealth-phase-c-verifiable-voprf`,
-  `sealed-sender-anti-abuse-economics`.
+- Core: `src/intake.rs`, `src/crypto/privacy_pass/`, `rules/src/intake.rs`,
+  `rules/src/privacy_pass.rs`.
+- Server: `construct-crypto/src/privacy_pass.rs`,
+  `identity-service/src/auth_rpc.rs` (`issue_tokens`, `effective_issuance_cap`),
+  `messaging-service/src/intake.rs`, `messaging-service/src/token_redeem.rs`,
+  `messaging-service/src/envelope.rs` (`token_gate_action`).

@@ -10,7 +10,7 @@ are conventional and which are ours.
 
 Claims about other systems are sourced from their published
 specifications and are dated; claims about Konstruct cite the reference
-implementation, as required by the editorial rule.
+implementation.
 
 ## B.1 The shared shape
 
@@ -27,13 +27,9 @@ same two-part pattern:
 The differences are in *when* fresh KEM material is introduced after
 the handshake, and *how* the large KEM objects are carried.
 
-The parameter split is shared too: Signal PQXDH, Apple PQ3 and Konstruct
-(since PQXDH v2, 2026-09-25) use the 1024 parameter set for the prekeys
-and the initial key, and the continuing ratchets — Apple's rekey, Signal
-SPQR, Konstruct Suite 4 — use ML-KEM-768. Konstruct's earlier PQXDH v1
-used ML-KEM-768 and mixed its secret in only after the first DH ratchet
-step, so the first chain of every session was classical; v2 puts the
-secret in the initial root key.
+The parameter split is shared too: Signal PQXDH, Apple PQ3 and Konstruct use the
+1024 parameter set for the prekeys and the initial key, and the continuing
+ratchets — Apple's rekey, Signal SPQR, Konstruct Suite 4 — use ML-KEM-768.
 
 ## B.2 Handshake-only versus continuing
 
@@ -42,8 +38,7 @@ secret in the initial root key.
 | Signal PQXDH (2023) | yes | no |
 | Apple iMessage PQ3 (2024) | yes | yes — periodic rekey |
 | Signal Triple Ratchet / SPQR (Oct 2025) | yes | yes — continuous chunked ratchet |
-| Konstruct Suites 1 and 2 | yes — PQXDH v2, mandatory (§4.3) | no |
-| Konstruct Suite 4 | yes | yes — sparse periodic rekey (§2.4) |
+| Konstruct | yes — PQXDH v2, mandatory (§4.3) | yes — Suite 4, mandatory: sparse periodic rekey (§2.4) |
 
 Signal's PQXDH was the first at-scale deployment and deliberately
 covered only the initial handshake, which means it provided no
@@ -52,30 +47,23 @@ rested on a single KEM contribution made at its start. Apple's PQ3 and
 Signal's later SPQR both exist to close that gap, and Konstruct's Suite
 4 addresses the same gap by the same reasoning.
 
-Konstruct without Suite 4 therefore sits at the PQXDH level. The
-continuing property requires Suite 4, which is negotiated separately
-(§2.4).
-
 ## B.3 Rekey cadence
 
 | System | Cadence |
 |---|---|
 | Apple PQ3 | approximately every 50 messages, **and at least once every 7 days** |
 | Signal SPQR | continuous — a new exchange proceeds as fast as message flow allows |
-| Konstruct Suite 4 | every 16 DH-ratchet turns, **and at least once every 7 days** (construct-core 0.24.1) |
+| Konstruct Suite 4 | every 16 DH-ratchet turns, **and at least once every 7 days** |
 
 The three units are not comparable directly. Konstruct counts DH
 ratchet turns — changes of conversational direction — while additionally bounding the epoch's
 wall-clock age; Apple counts messages and also guarantees a floor in wall-clock time; Signal is
 bounded only by how fast chunks can be carried.
 
-> **Changed in construct-core 0.24.1** (PQR-1, TODO 64.1). Until then Konstruct was the only one
-> of the three with no time-based floor: a one-sided conversation took no DH turn and so never
-> rekeyed, however long it ran. The exchange initiator now also proposes a new epoch on its next
-> send once the current one has stood for `pq_ratchet_max_age_seconds` (7 days) — the same floor
-> Apple PQ3 guarantees — independent of the turn count. A conversation in which only the
-> *responder* writes is covered too: the initiator's delivery receipts are its sends and carry the
-> proposal (Chapter 2 §2.4.3, §2.4.4 rule 6). Until 2026-10-01 this note said otherwise.
+A conversation in which only one side writes still rekeys. The exchange
+initiator proposes a new epoch once the current one is seven days old, and when
+it is the other side that writes, the initiator's delivery receipts are its
+sends and carry the proposal (Chapter 2 §2.4.3, §2.4.4 rule 6).
 
 ## B.4 Carrying the KEM objects
 
@@ -121,34 +109,22 @@ its user replies.
 
 ## B.6 Granularity of the post-quantum guarantee
 
-> **Changed 2026-09-30** (construct-core 0.24.0, PQR-2). Until then this section described a real
-> asymmetry: Konstruct's Suite 3 derived every message key of an epoch from one stored
-> `pq_epoch_secret`, so the post-quantum contribution was constant within an epoch while the
-> classical half already ratcheted per message. That gap is closed. What follows is the current
-> state, kept honest about what changed and when rather than rewritten as if it had always been
-> true.
-
 Signal's SPQR carries its own symmetric chain inside the post-quantum
 component, so the post-quantum contribution ratchets between rekeys and
 the post-quantum half of forward secrecy has the same per-message
 granularity as the classical half. Each epoch's ML-KEM Braid output
 reseeds that chain.
 
-Konstruct's Suite 4 does the same in kind, by a different mechanism. A completed epoch's
-ML-KEM-768 secret is spent once, into two directional chain keys (§2.4.1), and is never itself
-stored; each message takes the next key of its sender's chain, and a receiver's PQ key for a read
-message is derivable by neither side afterwards — the chain that produced it has already stepped
-past that index (§2.4.4 rule 5). Forward secrecy at message granularity is now supplied by *both*
-halves of the ratchet, where before it was the classical Double Ratchet alone.
+Konstruct's Suite 4 does the same in kind, by a different mechanism. A completed
+epoch's ML-KEM-768 secret is spent once, into two chain keys, one for each
+direction (§2.4.1), and is not stored. Each message takes the next key of its
+sender's chain, and the chain steps past it (§2.4.4 rule 5). Both halves of the
+ratchet give forward secrecy message by message.
 
-A completed epoch, in turn, now arrives at least every 16 DH-ratchet turns or every 7 days —
-whichever comes first, since `PQR-1` was resolved in construct-core 0.24.1 (§2.4.3) — rather than
-only on a turn count a one-sided conversation might never reach. The practical reading: an
-adversary who steals a session state now recovers no post-quantum contribution to a message
-already read, regardless of epoch, whether or not they can also break X25519. What they can still
-recover is the *future* of the current epoch's chains and any not-yet-consumed skipped key within
-`PQ_CHAIN_RETENTION` (§2.4.3) — the same residual an equivalent compromise leaves against the
-classical chain.
+An adversary who steals a session state recovers no post-quantum contribution to
+a message already read, even if they can break X25519. What they can recover is
+the future of the current epoch's chains, and any skipped key not yet used
+(§2.4.3), as with the classical chain.
 
 ### Healing after a state compromise
 
@@ -158,8 +134,8 @@ there Suite 4 is slower than SPQR:
 
 | | Konstruct Suite 4 | Signal SPQR |
 |---|---|---|
-| Epoch frequency | At least every 16 DH turns or 7 days, whichever comes first (`pq_ratchet_interval`, `pq_ratchet_max_age_seconds`; construct-core `src/config.rs:68,73`, defaults `:146-147`) | The next epoch starts as soon as the previous one completes: a few exchanges |
-| Who generates the encapsulation key | Always the DR initiator (`maybe_advance_pq_ratchet`, `maybe_start_pq_exchange_by_age`: `is_pq_initiator` only; `double_ratchet/internals.rs:312,330`) | The roles alternate |
+| Epoch frequency | At least every 16 DH turns or 7 days, whichever comes first (`pq_ratchet_interval`, `pq_ratchet_max_age_seconds`; `src/limits.rs`) | The next epoch starts as soon as the previous one completes: a few exchanges |
+| Who generates the encapsulation key | Always the DR initiator (`maybe_advance_pq_ratchet`, `maybe_start_pq_exchange_by_age`: `is_pq_initiator` only; `double_ratchet/internals.rs`) | The roles alternate |
 | Wire form | The whole encapsulation key (1184 B) or ciphertext (1088 B) in the WirePayload PQ section of every outgoing frame, receipts included, until implicitly acknowledged; outside the plaintext padding (§2.4.4 rule 2; [Chapter 5 §5.3](./05-message-encryption.md#53-wire-format-wirepayload-header)) | Erasure-coded chunks of uniform size |
 
 Against an adversary who steals a session state and later has a quantum
@@ -227,9 +203,7 @@ the protocol properties; the underlying construction was published at
 Eurocrypt 2025 and USENIX Security 2025. Apple's PQ3 received an
 independent mechanised analysis published at USENIX Security 2025.
 
-Konstruct's construction has received no formal analysis. This is
-stated as a fact about the current state of the work, not as a
-deficiency claim about the construction.
+Konstruct's construction has received no formal analysis.
 
 ## B.10 Sources
 

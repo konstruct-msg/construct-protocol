@@ -34,17 +34,15 @@ What Konstruct guarantees against this adversary:
   session sealed whole) and the media of calls (DTLS 1.3 with
   X25519MLKEM768) are covered too. **This does not cover every layer:**
   groups, several server-signed objects and some sealed boxes are still
-  classical — see [Post-quantum coverage](#post-quantum-coverage) below. Until
-  2026-10-01 this line promised the property "for sessions that used
-  Suite 2 (PQXDH)", a suite no session negotiates, and named no
-  exceptions.
+  classical — see [Post-quantum coverage](#post-quantum-coverage) below.
 
 What Konstruct does **not** guarantee:
 
 - That a sufficiently sophisticated network adversary cannot infer
   *that* communication is happening. The [transport
-  layer](./06-transport.md) reduces this surface (VEIL, padding, cover
-  traffic) but does not eliminate it.
+  layer](./06-transport.md) reduces this surface (VEIL, padding) but
+  does not eliminate it. There is no cover traffic: it was retired in
+  construct-core 0.55.0, before any client sent it.
 
 ### Server adversary
 
@@ -53,65 +51,48 @@ honest-but-curious, malicious, fully compromised. Konstruct's
 server is *blind to message content by construction* — the same key
 material the client uses to decrypt simply is not on the server.
 
-**Sealed sender is deployed and on by default.** Outgoing user traffic —
-messages, delivery receipts, call signalling, and the session-control
-handshake — is *sealed*: ordinary sealed sends use the dedicated
-`SendSealedMessage` RPC whose request carries only `sealed_sender`
-bytes plus an optional attempt id; transitional session-control paths
-may still carry `Envelope.sealed_sender`, but the outer sender,
-conversation id, and real content type are omitted. In both paths the
-client seals a server-issued sender certificate to the recipient's
-identity key, so only the recipient can recover who sent a message. A
-compromised server therefore **cannot** read `sender_id` from sealed
-traffic and cannot directly reconstruct the `sender_id → recipient_id`
-edge for a sealed message.
+**Sealed sender is on for everything a client sends**: messages, delivery
+receipts, call signalling, decryption errors. A send uses the
+`SendSealedMessage` RPC, which carries the sealed bytes and no
+authentication; the client opens it on a channel without its access token.
+Inside, who wrote the message is readable only by the recipient. A
+compromised server therefore cannot read the sender of a message, and
+cannot read the `sender → recipient` edge off it
+([Chapter 8](./08-metadata-privacy.md)).
 
-- Client policy (always-on in release builds): `construct-ios`
-  `Services/StealthPolicy.swift:43` (`isEnabled`), `:72`
-  (`shouldUseSealedSender`).
-- Client transport: `construct-ios`
-  `Networking/gRPC/Services/MessagingServiceClient.swift:203`-`:225`
-  (`sendSealedMessage` uses no outer `Envelope`, sender,
-  conversation id, or content type).
-- Legacy sealed control transport: `construct-ios`
-  `Networking/gRPC/Services/MessagingServiceClient.swift:35`-`:68`,
-  `:269`-`:351`; `construct-server`
-  `messaging-service/src/grpc.rs:333`-`:360`.
-- Sealed-inner construction: `construct-ios`
-  `Security/StealthSenderService.swift:400`-`:415` (ordinary traffic
-  omits `content_type`; only structural sealed-sender exceptions are
-  visible before decrypt).
-- Server handling: `construct-server`
-  `messaging-service/src/grpc.rs:701`-`:750`
-  (`send_sealed_message` deliberately does not extract an authenticated
-  user id) and `messaging-service/src/envelope.rs:140`-`:270`
-  (`dispatch_sealed_sender` routes from `SealedInner` without a sender).
+- Client policy: `construct-apple` `Services/StealthPolicy.swift`
+  (`isEnabled`, always true in a release build).
+- Sealing and the choice between the three forms of a sealed message:
+  `construct-core/src/crypto/sealed_sender/mod.rs`.
+- Server: `construct-server` `messaging-service/src/grpc.rs`
+  (`send_sealed_message`) and `messaging-service/src/envelope.rs`
+  (`dispatch_sealed_sender`).
 
-What the server can still see today (single-trusted-server alpha), even
-with sealed sender:
+What the server can still see:
 
-- The **recipient** identifier, delivery tag, token fields, payload size,
-  and delivery timestamp of each sealed message. The sender is not in
-  the `SendSealedMessage` request or the plaintext `SealedInner`; it is
-  inside `sender_cert_ciphertext`.
-- The pre-existing **contact graph** — contact relationships are stored to
-  route message streams.
-- **Ciphertext size after padding** and traffic timing/volume.
-- **Connection metadata** at the network layer: the source IP address
-  (unavoidable for packet routing), transport handshake characteristics,
-  and session durations. The server does **not** store the raw IP — its
-  anti-abuse rate-limit keys and logs use a salted one-way hash of the
-  address (`construct-utils/src/lib.rs:92` `hash_client_ip`, applied in
-  `construct-user-service/src/account.rs:140` and
-  `construct-auth-service/src/devices.rs:292`). The honest limit: a salted
-  hash of the small IPv4 address space is not perfectly anonymous against a
-  party holding the salt — it removes the raw address from storage, it does
-  not make the origin undiscoverable.
-- The encrypted payload bytes (it must, in order to route them).
+- The **recipient**, the token fields, the padded size and the time of
+  each sealed message.
+- Which **account a key bundle is fetched for**. Clients fetch bundles
+  without their access token, so the request names the peer and not the
+  one who asks — but it comes from their network address.
+- **Contact edges as keyed hashes**: an accepted contact is stored as
+  `HMAC(secret, account) , HMAC(secret, peer)`, so that a call is taken
+  only from a contact. This keeps the graph out of a leaked database, not
+  out of reach of the operator, who holds the secret. **Blocks** are
+  stored in the clear: who blocked whom.
+- **Connection metadata**: the source address, transport characteristics,
+  session durations. The address is not written to the database or the
+  logs. To limit sealed sends and anonymous bundle fetches the server
+  holds it in an in-memory counter for a minute or two (the /64 for
+  IPv6); the bundle counter's key names the account whose bundle was
+  asked for (`construct-server` `key-service/src/main.rs`, `bucket_for`).
+- What Apple sees through **push notifications**
+  ([Chapter 16](./16-push.md)): for an incoming call today, the caller's
+  account id.
 
 Anti-abuse tokens (Privacy Pass) accompany sealed sends. Server-side token
-**enforcement** (`MSG_STEALTH_TOKEN_POLICY`) currently runs in `warn` mode,
-not `enforce` — see [Implementation Status](./07-implementation-status.md).
+**enforcement** (`MSG_STEALTH_TOKEN_POLICY`) runs in `warn` mode: a message
+without a token is counted and delivered.
 
 ### Historical device adversary
 
@@ -136,11 +117,13 @@ Forward secrecy holds up to the retention window, not to the moment of
 compromise. A stolen snapshot contains, besides the current state: up to
 3 previous states per peer device, kept for 7 days
 (`MAX_PREVIOUS_STATES`, `PREVIOUS_STATE_TTL_SECONDS`,
-`construct-core/src/orchestration/session_lifecycle.rs:29,37`); the
+`construct-core/src/orchestration/session_lifecycle.rs`); the
 previous epoch's post-quantum chain (`PQ_CHAIN_RETENTION = 2`,
-`double_ratchet/mod.rs:246`); and up to 1000 skipped message keys for
-7 days (`max_skipped_messages`, `max_skipped_message_age_seconds`,
-`config.rs`). Messages those keys open are readable from the snapshot
+`construct-core/src/crypto/messaging/double_ratchet/mod.rs`); and up to 1000 skipped message keys for
+7 days (`MAX_SKIPPED_MESSAGES`, `MAX_SKIPPED_MESSAGE_AGE_SECONDS`,
+`construct-core/src/limits.rs`). Attachments of delivered messages, and
+the messages themselves, are on the device for as long as the person
+keeps them. Messages those keys open are readable from the snapshot
 ([Chapter 5 §5.9](./05-message-encryption.md#59-previous-states)).
 
 ### Spam / Sybil adversary
@@ -167,7 +150,7 @@ Konstruct does **not** defend against:
   Keychain; crypto and Double-Ratchet session state that must survive a
   background/locked push-decrypt is gated
   `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` —
-  `construct-ios` `Security/KeychainManager.swift:21` `cryptoKeyAccessible`);
+  `construct-apple` `Security/KeychainManager.swift` `cryptoKeyAccessible`);
   if those primitives are broken, so is everything that relies on them.
 - Hardware-level side channels (Spectre, power analysis, EM
   emanations). Software-level constant-time primitives (`subtle`
@@ -190,17 +173,19 @@ HKDF-SHA256) are not listed: at 256-bit keys they are not the weak point.
 | 1:1 session handshake | **Yes** | PQXDH v2: an ML-KEM-1024 (Kyber-1024) secret in the root key beside X25519 ([04](./04-session-handshake.md)) | `construct-core/src/crypto/pq_x3dh.rs` |
 | 1:1 messages after the handshake | **Yes** | Suite 4: sparse continuous ML-KEM-768 (Kyber-768) ratchet, one post-quantum key per message, a new epoch at least every 7 days ([02 §2.4](./02-cryptographic-primitives.md)) | `construct-core/src/crypto/messaging/double_ratchet/internals.rs` |
 | Attachments | **Yes**, through the message | AES-256-GCM, key carried inside the 1:1 message; blob padded to a Padmé bucket since construct-core 0.33.0 ([02 §2.2.3](./02-cryptographic-primitives.md#223-chacha20-poly1305-aead)) | `construct-core/src/media.rs` |
-| Prekey bundle authentication | **Yes** | Ed25519 + ML-DSA-65 (Dilithium-3) hybrid signatures, required before PQXDH | `construct-core/src/orchestration/pq_prekey_plan.rs:217` |
-| History transfer between own devices | **Yes** | Channel key from X25519 **and** ML-KEM | `construct-core/src/history/channel.rs:49` |
-| Sealed sender: who sent a message, **after first contact** | **Yes** (construct-core 0.26) | Session envelope: keyed from the session's PQXDH v2 root, writer found by a tag ([08](./08-metadata-privacy.md)) | `construct-core/src/crypto/sealed_sender/envelope.rs`, `book.rs` |
-| Sealed sender: who sent a session's **first** message | **Yes** (construct-core 0.27) | First-flight box: X25519 plus the handshake's ML-KEM-1024 secret; the certificate and the whole handshake header are inside ([08](./08-metadata-privacy.md)). Android bundle fetches still name the fetcher (`BF-1`) | `construct-core/src/crypto/sealed_sender/first_flight.rs` |
-| **Other sealed boxes** | **Partly** | A DECRYPTION_ERROR about an enveloped message goes back along the session envelope (post-quantum). One about a failed first message, and device metadata sealed to sibling devices, are still the X25519 box | `src/crypto/sealed_sender/mod.rs` (`seal_to_x25519_public`), `src/orchestration/decryption_error.rs:120`, `src/uniffi_bindings.rs` (`seal_to_device_key`) |
-| **Server-signed objects** | **No** (authentication) | Sender certificates and Key Transparency tree heads are judged by Ed25519. Hybrid Ed25519 + ML-DSA-65 server keys delegated by an offline root are implemented in the core (0.32.0, [03 §3.11](./03-identity-key-hierarchy.md#311-server-signing-keys-rooted-offline)) but decide nothing until a root is pinned, and none is. A future quantum attacker could forge an Ed25519 signature; it cannot use that to read recorded traffic. After first contact a peer is held by its pinned KEM identity key, not the certificate ([04](./04-session-handshake.md)) | `src/crypto/sealed_sender/mod.rs` (`verify_sender_cert`, `check_signature`), `src/crypto/key_transparency.rs` (`verify_proof`), `src/crypto/server_trust.rs:50` (`PINNED_ROOTS`, empty) |
-| **Device and recovery authentication to the server** | **No** (authentication) | Ed25519 device signatures and the Ed25519 recovery key derived from the seed phrase ([11](./11-account-recovery.md)). A forgery would act on the account at the server; it does not decrypt messages | `src/crypto/keys.rs:472`, `src/crypto/recovery.rs:92` |
-| **Calls** | **Yes** (since 2026-10-01) | DTLS 1.3 with X25519MLKEM768 for the SRTP keys ([10](./10-calls.md)). Chosen by the two endpoints: a peer whose build does not offer the group gets X25519 alone, and the app cannot see which was agreed | libwebrtc field trial `WebRTC-EnableDtlsPqc`, construct-ios `WebRTCSession.swift` |
-| **Group messaging (MLS)** | **No** | `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519` ([12](./12-group-messaging.md)); no shipping product surface | `src/group/mls_store.rs:39` |
+| Prekey bundle authentication | **Yes** | Ed25519 + ML-DSA-65 (Dilithium-3) hybrid signatures, required before PQXDH | `construct-core/src/orchestration/pq_prekey_plan.rs` |
+| History transfer between own devices | **Yes** | Channel key from X25519 **and** ML-KEM | `construct-core/src/history/channel.rs` |
+| Sealed sender: who sent a message, **after first contact** | **Yes** (construct-core 0.26) | Session envelope: keyed from the session's PQXDH v2 root, writer found by a tag ([08](./08-metadata-privacy.md)) | `construct-core/src/crypto/sealed_sender/envelope.rs`, `construct-core/src/crypto/sealed_sender/book.rs` |
+| Sealed sender: who sent a session's **first** message | **Yes** (construct-core 0.27) | First-flight box: X25519 plus the handshake's ML-KEM-1024 secret; the certificate and the whole handshake header are inside ([08](./08-metadata-privacy.md)) | `construct-core/src/crypto/sealed_sender/first_flight.rs` |
+| **Other sealed boxes** | **Partly** | A DECRYPTION_ERROR about an enveloped message goes back along the session envelope (post-quantum). One about a failed first message, and device metadata sealed to sibling devices, are still the X25519 box | `src/crypto/sealed_sender/mod.rs` (`seal_to_x25519_public`), `src/crypto/decryption_error.rs`, `src/uniffi_bindings.rs` (`seal_to_device_key`) |
+| **Server-signed objects** | **No** (authentication) | Sender certificates and Key Transparency tree heads are judged by Ed25519. Hybrid Ed25519 + ML-DSA-65 server keys delegated by an offline root are implemented in the core (0.32.0, [03 §3.11](./03-identity-key-hierarchy.md#311-server-signing-keys-rooted-offline)) but decide nothing until a root is pinned, and none is. A future quantum attacker could forge an Ed25519 signature; it cannot use that to read recorded traffic. After first contact a peer is held by its pinned KEM identity key, not the certificate ([04](./04-session-handshake.md)) | `src/crypto/sealed_sender/mod.rs` (`verify_sender_cert`, `check_signature`), `src/crypto/key_transparency.rs` (`verify_proof`), `src/crypto/server_trust.rs` (`PINNED_ROOTS`, empty) |
+| Devices of one account vouching for each other | **Yes** | Device certificates signed with Ed25519 + ML-DSA-65 ([14](./14-own-devices.md)) | `src/crypto/device_certificate.rs` |
+| Account recovery | **Yes** | The recovery key is hybrid, Ed25519 + ML-DSA-65, and the server accepts no other since 2026-11-01 ([11](./11-account-recovery.md)) | `src/crypto/recovery.rs`, `construct-server` `identity-service/src/recovery.rs` |
+| **Device sign-in to the server** | **No** (authentication) | An Ed25519 device signature opens a session. A forgery would act on the account at the server; it does not decrypt messages | `src/crypto/handshake/signing.rs` |
+| **Calls** | **Yes** (since 2026-10-01) | DTLS 1.3 with X25519MLKEM768 for the SRTP keys ([10](./10-calls.md)). Chosen by the two endpoints: a peer whose build does not offer the group gets X25519 alone, and the app cannot see which was agreed | libwebrtc field trial `WebRTC-EnableDtlsPqc`, construct-apple `WebRTCSession.swift` |
+| **Group messaging (MLS)** | **No** | `MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519` ([12](./12-group-messaging.md)); no shipping product surface | `src/group/mls_store.rs` |
 | **Privacy Pass tokens** | **No** (anti-abuse only) | VOPRF over Ristretto255 ([09](./09-privacy-pass.md)). A quantum attacker could mint tokens; blinding still keeps a redeemed token unlinkable to its issuance | `src/crypto/privacy_pass/mod.rs` |
-| **Transport TLS** | **Partly** | VEIL: since construct-core 0.31.2 the client's TLS profiles use rustls on `aws-lc-rs` and offer X25519MLKEM768 first, then X25519, P-256, P-384; whether it is agreed depends on the front, whose relay crate is built for it. QUIC: rustls with the `ring` provider, which offers no hybrid group. The iOS direct gRPC path uses the system TLS stack, whose hybrid support has not been verified against the server ([06](./06-transport.md)). TLS is not what keeps message content confidential either way | construct-veil `c3330a4` `src/tls_fingerprint.rs:189`-`:240`, `crates/construct-veil-relay/Cargo.toml:28`; `construct-transport/Cargo.toml:22` |
+| **Transport TLS** | **Partly** | VEIL: the client's TLS profiles use rustls on `aws-lc-rs` and offer X25519MLKEM768 first, then X25519, P-256, P-384; whether it is agreed depends on the front, whose relay crate is built for it. QUIC: rustls with the `ring` provider, which offers no hybrid group. The iOS direct gRPC path uses the system TLS stack, whose hybrid support has not been verified against the server ([06](./06-transport.md)). TLS is not what keeps message content confidential either way | `construct-veil/src/tls_fingerprint.rs`, `construct-transport/Cargo.toml` |
 
 The rows marked **No** or **Partly** are tracked as `PQC-1`…`PQC-6` in
 [Chapter 7 §7.3](./07-implementation-status.md#73-open-security-issues).
@@ -213,7 +198,7 @@ The rows marked **No** or **Partly** are tracked as `PQC-1`…`PQC-6` in
 | Integrity & authentication | ChaCha20-Poly1305 AEAD with bound AD ([05](./05-message-encryption.md)) | Network, server |
 | Forward secrecy | Per-message key derivation + chain key eviction ([05](./05-message-encryption.md)) | Historical device compromise |
 | Post-compromise security | DH ratchet step after one round-trip ([05](./05-message-encryption.md)) | Network compromise of a single session |
-| Replay resistance | Two-layer dedup: protocol (Double Ratchet message number) + application (ACK store) ([05](./05-message-encryption.md)) | Network |
+| Replay resistance | A message key is used once; the orchestrator also refuses a message id it has handled ([05](./05-message-encryption.md)) | Network |
 | Post-quantum confidentiality of 1:1 content | PQXDH v2 (ML-KEM-1024) and the Suite 4 ratchet (ML-KEM-768) ([04](./04-session-handshake.md), [02](./02-cryptographic-primitives.md)) — not every layer, see [Post-quantum coverage](#post-quantum-coverage) | A future quantum-equipped attacker replaying recorded traffic |
 | Identity unforgeability | Ed25519 + ML-DSA-65 hybrid signatures over prekey bundles ([03](./03-identity-key-hierarchy.md)) | Network, server |
 
@@ -224,12 +209,15 @@ The rows marked **No** or **Partly** are tracked as `PQC-1`…`PQC-6` in
   audited Rust cryptography crates listed in
   [Cryptographic Primitives](./02-cryptographic-primitives.md); the
   user's choice not to expose their device to an active attacker.
-- **Untrusted today**: the network path; the server (for message
-  content); other users (until they are explicitly added as contacts).
-- **Trust shrinks over time, by design**: the federation roadmap is
-  intended to remove the single-trusted-server assumption; the
-  veil-front transport is intended to reduce reliance on the network
-  not being adversarial.
+- **Untrusted**: the network path; the server, for message content and
+  for who wrote a message; other people, until they are added as contacts.
+- **Trusted with a warning**: a device the server says belongs to a peer and
+  that no device already known vouches for. It receives messages, and the
+  person is told ([Chapter 14 §14.3](./14-own-devices.md#143-device-certificates)).
+- **Trusted once, at first contact**: a peer's keys come from the server
+  the first time, or from a signed invite. Key Transparency and the
+  safety number are what can show that the server lied
+  ([Chapter 13](./13-key-transparency.md)).
 
 The remainder of this specification proceeds from this threat model.
 A property described later as "secure" means "secure against the

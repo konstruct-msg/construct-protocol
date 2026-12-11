@@ -2,6 +2,8 @@
 
 [Introduction](./introduction.md)
 [Architecture Overview](./architecture-overview.md)
+[Components and Repositories](./components.md)
+[The Life of a Message](./life-of-a-message.md)
 
 ---
 
@@ -18,6 +20,10 @@
 - [Account Recovery](./11-account-recovery.md)
 - [Group Messaging (MLS)](./12-group-messaging.md)
 - [Key Transparency](./13-key-transparency.md)
+- [Own Devices](./14-own-devices.md)
+- [Contacts and Invites](./15-contacts-and-invites.md)
+- [Push Notifications](./16-push.md)
+- [Storage on the Device](./17-storage-on-device.md)
 
 ---
 

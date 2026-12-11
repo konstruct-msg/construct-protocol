@@ -1,13 +1,9 @@
 # Group Messaging (MLS)
 
-> **Status: designed, core implemented, not a shipped feature.** The
-> cryptographic group engine exists in `construct-core/src/group/` (built on
-> [OpenMLS](https://openmls.tech/)), but there is no group-chat product
-> surface in the shipping clients, and this chapter is **not** yet a
-> normative interoperability specification. It documents the design and the
-> current implementation boundary so the direction is on record; treat every
-> statement as "designed / partial", not "in production". The 1:1 protocol
-> (Chapters 4–5) is unaffected.
+> **Not available yet.** The cryptographic engine is in the core
+> (`construct-core/src/group/`, built on [OpenMLS](https://openmls.tech/)) and
+> the server has a group service, but no client offers groups. This chapter
+> describes the design; it is not enough to build a compatible implementation.
 
 ## 12.1 Why MLS rather than pairwise fan-out
 
@@ -25,7 +21,7 @@ tree, so adding/removing a member and healing after a compromise are
 
 - MLS ciphersuite:
   **`MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519`**
-  (`construct-core/src/group/mls_store.rs:39`) — DHKEM-X25519 for the ratchet-tree
+  (`construct-core/src/group/mls_store.rs`) — DHKEM-X25519 for the ratchet-tree
   HPKE, AES-128-GCM as the group AEAD, SHA-256 as the hash, Ed25519 for
   signatures. This is a standard RFC 9420 ciphersuite; interoperability is
   a design goal.
@@ -69,18 +65,21 @@ store is exported for host-app persistence as a versioned CFE blob
 (`CfeMlsStoreV1`, `msg_type = 0x44`; CFE envelope per
 [§6.3](./06-transport.md#63-cfe--construct-frame-encoding)).
 
-## 12.5 Implementation boundary
+## 12.5 The server's part
 
-| Piece | Status |
+`group-service` (`MlsService`, `ChannelService`) keeps the list of members, orders
+commits, stores key packages and keeps ciphertext in PostgreSQL until members
+have fetched it. It knows who is in which group. It cannot read messages.
+
+`ChannelService` is for channels: one person writes, many read. No app offers
+them either.
+
+## 12.6 What is missing
+
+| | |
 |---|---|
-| MLS engine (OpenMLS wrapper, ciphersuite, device store) | **Implemented** in `construct-core/src/group/`. |
-| Group create / add / remove / commit / welcome plumbing | **Present** at the core API level. |
-| Server group service (ordering, fan-out, key-package directory) | Partial / not covered here. |
-| Client group-chat product surface (UI, notifications, membership UX) | **Not shipped.** |
-| Normative interop spec (wire messages, directory RPCs) | **Not written** — this chapter is descriptive only. |
-| Hybrid PQ group ciphersuite | Future work. |
-
-Until the interop spec and the shipping surface exist, a second
-implementation cannot target Konstruct groups from this document alone. That
-work is tracked as a future revision; see [Implementation
-Status](./07-implementation-status.md).
+| Engine: create, add, remove, commit, welcome, storage | In the core |
+| Server: ordering, key packages, storage | Implemented |
+| Group chats in any app | No |
+| Post-quantum ciphersuite | No; MUST be chosen before groups ship (`PQC-5`) |
+| A specification of the messages | No |

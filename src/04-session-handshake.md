@@ -10,11 +10,6 @@ post-quantum component holds.
 PQXDH v2 is **mandatory**: a new session is not created without a validly signed ML-KEM-1024
 prekey (§4.5). There is no classical-only fallback.
 
-> **Changed 2026-09-25 / 2026-09-27.** Earlier revisions of this chapter specified PQXDH v1
-> (ML-KEM-768 mixed in *after* the first DH ratchet step, so the first chain was classical only),
-> a responder that fetched the initiator's bundle from the server, and a tie-break rule for
-> simultaneous initiation. All three are gone. See the [changelog](./changelog.md).
-
 Keywords MUST, MUST NOT, SHOULD, MAY are per [RFC 2119](https://www.rfc-editor.org/rfc/rfc2119).
 
 ## 4.1 Notation and constants
@@ -40,17 +35,17 @@ Fixed byte strings:
 | Constant | Value | Source |
 |---|---|---|
 | Prologue | `b"KonstruktX3DH-v1"` (16 bytes) | `construct-core/src/crypto/keys.rs` |
-| Salt F | `[0xFF; 32]` | `construct-core/src/crypto/handshake/x3dh.rs:169` |
+| Salt F | `[0xFF; 32]` | `construct-core/src/crypto/handshake/x3dh.rs` |
 | HKDF info, PQXDH root key | `b"Construct-PQXDH-RootKey-v3"` ‖ SHA-256(KEM_pub) ‖ SHA-256(kem_ct) ‖ SHA-256(KIK_A) | `x3dh.rs` (`X3DH_ROOT_INFO_PQXDH`, `derive_root_key`) |
-| HKDF info, classical root key | `b"Construct-X3DH-RootKey-v1"` — builds without the `post-quantum` feature only; such builds cannot open sessions with the shipping clients | `x3dh.rs:152` |
-| Kyber prekey signature suite byte | `0x11` | `construct-core/src/crypto/kyber_prekey_auth.rs:37` |
-| Kyber SPK maximum age | 30 days, by signed `created_at` | `kyber_prekey_auth.rs:42` |
+| HKDF info, classical root key | `b"Construct-X3DH-RootKey-v1"` — not used by a shipping client | `x3dh.rs` |
+| Kyber prekey signature suite byte | `0x11` | `construct-core/src/crypto/kyber_prekey_auth.rs` |
+| Kyber SPK maximum age | 30 days, by signed `created_at` | `kyber_prekey_auth.rs` |
 | PQXDH v2 wire flag | bit `0x0100` of the wire `suite_id` | `construct-core/src/wire_payload.rs` (`PQXDH_V2_FLAG`) |
 | KEM identity key flag | bit `0x0200`: the initiator's KEM identity key follows the KEM ciphertext | `wire_payload.rs` (`KEM_IDENTITY_FLAG`) |
 | Identity answer flag | bit `0x0400`: the responder's answer to it follows | `wire_payload.rs` (`IDENTITY_PROOF_FLAG`) |
 | KEM identity seed | `HKDF-SHA256(salt = ∅, IKM = ML-DSA-65 seed of the hybrid key, info = b"Construct-KEM-identity-v1", L = 64)` | `construct-core/src/crypto/keys.rs` (`kem_identity_seed`) |
 | Identity-answer mix labels | `b"Construct-KEM-identity-root-v1"`, `b"Construct-KEM-identity-chain-v1"` | `double_ratchet/internals.rs` (`mix_identity_secret`) |
-| Suite identifiers | `0x0001` classic, `0x0002` PQ hybrid signatures, `0x0004` PQ ratchet (`0x0003` retired, PQR-2) | `construct-core/src/crypto/suite_id.rs` |
+| Suite identifiers | `0x0001` classic, `0x0002` PQ hybrid signatures, `0x0004` PQ ratchet (`0x0003` retired) | `construct-core/src/suite_id.rs` |
 
 An interoperable implementation MUST use these exact byte values; any difference produces a
 different root key and the first message fails its AEAD check.
@@ -72,12 +67,12 @@ Before any handshake, Bob MUST have published a bundle (wire format in
 
    `created_at` sits under the signature because the bundle's upload time is the server's own,
    unsigned claim; without it a server could serve a long-rotated key as current
-   (`kyber_prekey_auth.rs:44`-`:57`).
+   (`kyber_prekey_auth.rs`).
 4. Publish the hybrid identity key `HIK_pub` with its cross-signature (§2.3.3). It is required:
    PQXDH v2 refuses a bundle without it.
 5. Upload the bundle to the directory and rotate SPK and KEM-SPK periodically. Old SPK secrets
    (classical and Kyber) are kept for 14 days after rotation, so that handshakes already in the
-   relay's 7-day queue still open (`SPK_RETENTION_AFTER_ROTATION_SECS`, `crypto/keys.rs:18`).
+   relay's 7-day queue still open (`SPK_RETENTION_AFTER_ROTATION_SECS`, `construct-core/src/limits.rs`).
 
 The Kyber secret keys, the choice of prekey and decapsulation live in the core only; platforms
 store and publish what the core produces and never handle ML-KEM secrets.
@@ -96,7 +91,7 @@ Alice fetches the bundle of Bob's device. She MUST:
    degraded path that skips only this check for the classical SPK; it never applies to Kyber
    prekeys (step 4).
 3. If the bundle offers an OPK, select exactly one.
-4. Plan the post-quantum part (`construct-core/src/orchestration/pq_prekey_plan.rs:108`,
+4. Plan the post-quantum part (`construct-core/src/orchestration/pq_prekey_plan.rs`,
    `plan_pqxdh`). Alice MUST refuse the bundle — and create no session — if any of these holds:
 
    | Refusal | Condition |
@@ -112,15 +107,8 @@ Alice fetches the bundle of Bob's device. She MUST:
    A KEM-OPK is preferred; if it fails its checks, the KEM-SPK is used, and the KEM-SPK MUST
    pass them. The fingerprint of `HIK_pub` is pinned once X3DH has verified the bundle.
 
-There is no PQ-ratchet downgrade check here: the PQ ratchet (Suite 4, §2.4) is mandatory wherever
-`post-quantum` is built, so there is nothing a bundle can withhold to downgrade it.
-
-> **Removed with PQXDH v2** (2026-09-25, construct-core 0.18). Before then, step 5 of this list
-> refused a bundle (`PQ_DOWNGRADE_REFUSED`) if this device had previously advertised or used the
-> PQ ratchet and the fetched bundle no longer advertised the unsigned `supports_pq_ratchet`
-> capability. The same commit that made PQXDH v2 mandatory removed the capability flag and its
-> downgrade ledger together: once every build negotiates the PQ ratchet unconditionally, a
-> capability nobody can withhold cannot be downgraded.
+There is no PQ-ratchet downgrade check: the PQ ratchet (Suite 4, §2.4) is mandatory, so there is
+nothing a bundle can withhold to downgrade it.
 
 ### Step 2: Classical DH
 
@@ -164,7 +152,7 @@ first — is protected by both components.
 
 Alice initialises the Double Ratchet from `SK_root`, taking `SPK_B_pub` as the initial remote
 ratchet key, and encrypts. Every message she sends on this state carries the **handshake
-header** until Bob's first reply arrives (`construct-core/src/crypto/messaging/double_ratchet/mod.rs:306`-`:317`):
+header** until Bob's first reply arrives (`construct-core/src/crypto/messaging/double_ratchet/mod.rs`):
 
 - `EK_A_pub` and `opk_id` (in the header fields of §5.3);
 - `kem_ct` (1568 bytes) and `kyber_otpk_id` (0 when the KEM-SPK was used);
@@ -181,9 +169,8 @@ flight reaches him first. Once Bob replies, Alice stops sending it.
 ### 4.4.1 What opens a session
 
 A message opens a new state if and only if it carries a KEM ciphertext
-(`construct-core/src/orchestration/receiving_init_plan.rs:37`). Its message number does not
-matter: a header on message 5 opens exactly as one on message 0. Until 2026-09-27 only message 0
-could open, and a lost first message cost the session until a reset.
+(`construct-core/src/orchestration/receiving_init_plan.rs`). Its message number does not
+matter: a header on message 5 opens exactly as one on message 0.
 
 - If Bob holds **no** state with Alice's device, the message is queued and opened (§4.4.2).
 - If Bob holds a state and the message decrypts on it or on a previous state (§5.9), it is simply
@@ -196,21 +183,20 @@ could open, and a lost first message cost the session until a reset.
 Bob does **not** fetch Alice's bundle to open. A sealed message carries a sender certificate
 (§8), and the certificate names Alice's identity key and device id, signed by the server.
 Bob's core opens with the key the certificate names once the certificate passes
-`identity_for_opening` (`construct-core/src/crypto/sealed_sender/mod.rs:299`):
+`identity_for_opening` (`construct-core/src/crypto/sealed_sender/mod.rs`):
 
 1. The certificate signature verifies under a server key the client accepts
-   (`check_signature`, `:323`; Chapter 3 §3.11): a delegated hybrid key once a root is pinned,
+   (`check_signature`; Chapter 3 §3.11): a delegated hybrid key once a root is pinned,
    otherwise one of the Ed25519 certificate-signing keys the platform handed to the core. With
    no such key held yet, nothing is dropped and the open is retried later.
 2. The identity key is 32 bytes and **derives to the device id** the certificate names. A
    certificate naming someone else's device is refused.
 3. The certificate has not been expired for longer than a message may wait at the relay
-   (`MAX_DELIVERY_AGE_SECS`, 7 days, `sealed_sender/mod.rs:213`).
+   (`MAX_DELIVERY_AGE_SECS`, 7 days, `sealed_sender/mod.rs`).
 
 The signature is mandatory here and only here. Anyone who knows Bob's public identity key can
 seal an envelope to him, so an unsigned certificate is a stranger's claim to be any account.
-Before 2026-09-27 that did not matter because the key came from a bundle the server served; now
-the key comes from the certificate, and the server's signature is what binds the key to an
+The key comes from the certificate, and the server's signature is what binds the key to an
 account. Delivery into an existing session does not consult the certificate: the ratchet
 authenticates it.
 
@@ -220,8 +206,7 @@ was from, and the receiver no longer guesses which of the sender's devices wrote
 **Every message names its writer.** A first message names its device through the certificate; a
 later sealed message through the session envelope's tag (Chapter 8). A receiver therefore decrypts
 a message on the one session of the device it names, and never tries it against each of a peer's
-devices in turn. construct-core 0.34.0 (2026-10-04) removed the export that planned such a walk
-(`plan_receiving_decrypt`); it had been used only for unsealed messages from a peer.
+devices in turn.
 
 ### 4.4.3 Key agreement
 
@@ -251,7 +236,7 @@ the certificate carries the server's Ed25519 signature. A quantum adversary able
 the time of the attack could open a state "from Alice", and since any handshake header opens a
 state (§5.9), at any time. Alice's side does not have this gap — she encapsulates to a Kyber key
 signed by Bob's pinned hybrid key. The proof below closes Bob's side without a signature, so the
-first contact stays deniable (`decisions/responder-authenticates-initiator-by-kem.md`).
+first contact stays deniable.
 
 1. **The key.** Every device has an ML-KEM-1024 identity key `KIK`, whose 64-byte seed is derived
    from the ML-DSA-65 seed of its hybrid key (§4.1). It is not stored separately and is restored
@@ -280,7 +265,7 @@ first contact stays deniable (`decisions/responder-authenticates-initiator-by-ke
 
 What this does not give: messages of Alice's first flight are authenticated classically, and an
 unproven state is not treated differently from a proven one when it becomes current. Both are
-open questions in the decision.
+open questions.
 
 ## 4.5 Simultaneous opening
 
@@ -296,21 +281,13 @@ two of the peer's one-time prekeys for one state that will be used
 ## 4.6 Suite 4 is not negotiated
 
 Suite 4 (the sparse continuous ML-KEM-768 ratchet, per-message chains — §2.4, §5) is not
-negotiated from the bundle's `crypto_suite`, or from anything else: it is mandatory wherever the
-core's `post-quantum` build feature is present, which is every shipping platform build. The
+negotiated from the bundle's `crypto_suite`, or from anything else: it is mandatory. The
 handshake itself is the same PQXDH v2 for every suite; Suite 4 is the ratchet layer that
 continues after it. The split mirrors Signal (PQXDH and SPQR) and Apple PQ3: ML-KEM-1024 for
 prekeys and the first message, ML-KEM-768 in the ratchet.
 
-> **Changed with PQXDH v2** (2026-09-25, construct-core 0.18). Before then this suite (numbered 3)
-> was negotiated per session from an unsigned `supports_pq_ratchet` bundle capability, with a
-> downgrade refused (`PQ_DOWNGRADE_REFUSED`, §4.3 Step 1) if a device that had used it saw the
-> capability withdrawn. The same commit that made PQXDH v2 mandatory removed the capability and
-> the downgrade check together, heading this section "Suite 3/4 negotiation boundary" until this
-> revision — there has been no negotiation boundary to describe since 2026-09-25.
-
 Suite 3 — the same mandatory ratchet, but an epoch secret mixed once per epoch instead of a chain
-per message — is retired as of construct-core 0.24.0 without a compatibility path: a suite-3
+per message — is retired without a compatibility path: a suite-3
 message is refused at unpack, and a suite-3 stored session is refused at restore, so the next
 send opens a suite-4 session instead (§2.4).
 
@@ -334,7 +311,7 @@ send opens a suite-4 session instead (§2.4).
 - ML-KEM: `construct-core/src/crypto/pq_x3dh.rs` (`mlkem1024_*`)
 - Kyber prekey signatures: `construct-core/src/crypto/kyber_prekey_auth.rs`
 - PQ plan and refusals: `construct-core/src/orchestration/pq_prekey_plan.rs`
-- Receiving open: `construct-core/src/orchestration/orchestrator.rs` (`open_receiving`)
+- What opens, and which prekey it names: `construct-core/src/orchestration/receiving_init_plan.rs`
+- Receiving open: `construct-core/src/orchestration/orchestrator/session_opening.rs`
 - Sender certificate check: `construct-core/src/crypto/sealed_sender/mod.rs`
-- Design record: construct-docs `decisions/pqxdh-v2-mandatory-pq-cutover.md`,
-  `decisions/first-message-opens-without-the-server.md`
+
