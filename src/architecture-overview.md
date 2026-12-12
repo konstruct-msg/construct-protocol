@@ -19,14 +19,13 @@ network at all.
 
 ## Design position
 
-Four goals pull against one another. Konstruct takes a deliberate position
-rather than pretending to maximise all four at once:
+Four goals pull against one another. This is where Konstruct stands on each:
 
 | Goal | Position |
 |---|---|
 | **Security (E2EE)** | A *floor*, not a tradeoff. Content confidentiality/integrity is always on and independent of any server. |
 | **Censorship-resistance** | The *primary driver*. The hardest tier is a national **allowlist** (only an explicit set of destinations is reachable), which pure obfuscation cannot cross. |
-| **Usability** | Kept high. Entry selection, relay choice, and re-homing are designed to require no user configuration. |
+| **Usability** | Kept high. The choice of path and of relay asks nothing of the user. |
 | **Anonymity** | Metadata *minimisation* (sealed sender), **not** network-layer unlinkability. Konstruct deliberately does **not** run a mixnet. |
 
 The anonymity position is load-bearing enough to state precisely. Konstruct
@@ -35,8 +34,8 @@ a global observer:
 
 | Provided | Not provided (deliberately out of scope) |
 |---|---|
-| Identity is a **public key** — registration is passwordless, with no phone number, email, or mandatory username. There is no personal datum to link an account to a real person, even under full server seizure. | **Network-layer unlinkability** — who-talks-to-whom against an adversary who can watch both legs of a relay or correlate timing. That is a mixnet's job; a single relay hop hides the user's IP, not the linkage. |
-| Sealed sender removes sender identity from the delivery path for sealed traffic. | It does not erase pre-existing server-side contact records or hide the recipient from the delivery node. |
+| Identity is a **key** — registration is passwordless, with no phone number, email, or mandatory username. The server holds no personal datum that links an account to a real person. | **Network-layer unlinkability** — who-talks-to-whom against an adversary who can watch both legs of a relay or correlate timing. That is a mixnet's job; a single relay hop hides the user's IP, not the linkage. |
+| Sealed sender removes sender identity from the delivery path. | It does not hide the recipient from the delivery node, nor undo what the server holds for other reasons (blocks, contact edges as keyed hashes — [Chapter 8](./08-metadata-privacy.md)). |
 
 A mixnet (Sphinx packets, per-hop cover traffic) would add network-layer
 unlinkability at a large cost to usability and — being enumerable — to
@@ -50,11 +49,11 @@ offline foundation. Each is a distinct concern with its own implementation;
 they are composed, not merged.
 
 ```
-   always-on floor ─── E2EE (Double Ratchet · sealed sender)  ·  identity = public key (no PII)
+   always-on floor ─── E2EE (Double Ratchet · sealed sender)  ·  identity = a key (no personal data)
    ══════════════════════════════════════════════════════════════════════════════════════
    ▲ outward path
    │  Transport        move bytes + obfuscation   (QUIC/H3 · veil-front HTTPS · H2 fallback)
-   │  EntryDirectory   find a reachable, un-burned entry point
+   │  EntryDirectory   find a reachable entry point that is not blocked
    │  RouteLayer       a single proxy hop that hides the user's IP from the server
    │  Overlay          location-independent addressing & discovery (route_id, DHT)
    │  Delivery         federation, store-and-forward, trust posture
@@ -64,18 +63,20 @@ they are composed, not merged.
 
 | Layer | Role | Where it lives | Status |
 |---|---|---|---|
-| **Transport** | Carry bytes; obfuscate them where a censor inspects. Two stacks — engine-QUIC/H3 for speed everywhere, veil-front HTTPS for censored networks — selected by one client-side router. | `construct-transport`, `construct-veil`, iOS `TransportRouter` | Both stacks implemented; plain QUIC and veil-front in production use. |
-| **EntryDirectory** | Discover a live entry point the censor has not blocked, and rotate off blocked ones without user action. | client + backend (design) | Designed; not yet implemented. |
-| **RouteLayer** | One proxy hop hiding the user IP from the home server (IP-hiding, not unlinkability). | veil-front relay | The single-hop model is the accepted design; deeper anonymity (mixnet) is explicitly out of scope. |
-| **Overlay** | Address an account by a location-independent identifier so it stays reachable after it moves. | `construct-core`, backend | Identity key + `route_id` present; dual-addressing and DHT discovery planned. |
-| **Delivery** | Server-to-server sealed delivery between independent deployments; a seizure-safe relay posture; two domestic nodes forming a self-contained island. | `construct-core` (federation), relay profiles | Federation implemented; multi-node interoperability test outstanding. |
+| **Transport** | Carry bytes; obfuscate them where a censor inspects. The direct path is gRPC over HTTP/3 (QUIC) or HTTP/2; the obfuscated one is `veil-front`, HTTPS through a relay. Which one the next call takes is one state machine shared by the clients. | `construct-transport`, `construct-veil`, `construct-core/rules/src/transport_route.rs` | Both in production. |
+| **EntryDirectory** | Know more than one relay and leave one that stops answering. | `construct-core/rules/src/veil_fronts.rs`, `construct-server` `veil-service` | A signed list of relays, each pinned to its certificate key, is delivered over the working path; a relay that does not answer is left. Discovery for a client that has no working path at all is by hand (a link or a QR code). |
+| **RouteLayer** | One proxy hop hiding the user's IP from the home server (IP-hiding, not unlinkability). | the `veil-front` relay in `construct-veil` | In production, as the same relay. Deeper anonymity (a mixnet) is out of scope. |
+| **Overlay** | Address an account by a key it chose, not by an id a server assigned. | `construct-core/rules/src/account_address.rs` | The address travels in invites and contact cards, and a sealed message can name its recipient by it. Discovery across servers (a DHT) is planned. |
+| **Delivery** | Sealed delivery between independent servers; two nodes inside one country forming a self-contained island. | `construct-server/crates/construct-federation` | Federation implemented; not run between two operators. |
 | **Mesh floor** | Keep 1:1 messaging alive with no internet and no server, over local radio. | design (see below) | Analysis only; a proof-of-concept spike is the next step. |
 
-`route_id` is the SHA-256 of the account's identity public key. Because it is
-derived from the key and carries no location, an account can move between
-servers (or onto a domestic island, or onto the mesh) and remain addressable —
-this is what makes zero-configuration re-homing and the offline mesh share one
-identity model.
+An account's address is its Ed25519 recovery public key — the one its recovery
+phrase derives ([Chapter 11](./11-account-recovery.md)). The server finds the
+account by `route_id = SHA-256(0x0001 ‖ key)`. The key carries no location, so
+an account that moves to another server, to a domestic island or onto the mesh
+keeps its address. A client computes its own address from the phrase and never
+takes it from the server: a key the server handed over could name another
+account, and everyone invited would write there.
 
 ## Graceful degradation by network tier
 
@@ -102,17 +103,16 @@ as finishing censorship-resistance.
 
 ## The offline mesh floor (design)
 
-The lowest rung keeps two people messaging with no infrastructure at all — a
-total blackout or a fully sealed island. It is a **parallel offline mini-stack**
-that supplies its own addressing, routing, and store-carry-forward, and it
-carries **opaque Konstruct end-to-end payloads** — it does not replace the
-message crypto.
+The lowest rung keeps two people messaging with no infrastructure at all. It
+does not exist yet. As designed, it is a separate offline stack with its own
+addressing, routing and store-and-forward, and it carries Konstruct's
+end-to-end payloads unchanged.
 
 The design direction adopts **Reticulum** (a cryptographic networking stack
 that routes over any medium) as the overlay, for two reasons: its
-destination addressing is a hash of a public key, which maps directly onto
-Konstruct's `route_id`; and it is medium-agnostic, so "which radio" becomes a
-pluggable interface rather than a new routing engine.
+destination addressing is a hash of a public key, as `route_id` is; and it
+does not depend on the medium, so a radio is an interface to it and not a new
+routing engine.
 
 | Interface | Range | Bandwidth | Platform reach | Role |
 |---|---|---|---|---|
@@ -127,13 +127,11 @@ interoperability, to be resolved by a laptop-first spike before any mobile work.
 
 ## What the architecture does and does not provide
 
-Consistent with [Transport §6.6](./06-transport.md), stated for the whole system:
-
 **Provided:** content confidentiality and integrity (E2EE, always on); no link
-between an account and a real-world person; sealed sender removing sender
-identity from sealed delivery requests; the user's IP hidden from the home
-server; the home server's IP hidden from the censor; and continued operation as
-the network degrades — including, by design, with no network.
+between an account and a real-world person; sealed sender removing the sender's
+identity from the delivery request; and, on the VEIL path, the user's IP hidden
+from the home server and the home server hidden from the censor. On the direct
+path the server sees the address the connection comes from.
 
 **Not provided:** unlinkability of who-talks-to-whom against an adversary who
 observes both ends or correlates timing; recipient identity at the delivering
@@ -145,6 +143,8 @@ relay hop is IP-hiding, not anonymity, and Konstruct does not claim otherwise.
 | For | Read |
 |---|---|
 | Who the system protects against | [Threat Model](./01-threat-model.md) |
+| What each repository holds | [Components and Repositories](./components.md) |
+| One message, start to end | [The Life of a Message](./life-of-a-message.md) |
 | The cryptographic floor these layers carry | [Message Encryption](./05-message-encryption.md) |
 | Normative transport, CFE, and VEIL requirements | [Transport Layer](./06-transport.md) |
 | The authoritative, per-component build state | [Implementation Status](./07-implementation-status.md) |

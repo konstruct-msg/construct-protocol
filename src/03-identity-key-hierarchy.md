@@ -13,14 +13,18 @@ chapter are to be interpreted as described in
 
 ## 3.1 Identity model
 
-A Konstruct **identity** is a 36-character UUID issued by the
-registration service. It MUST be treated as opaque by the protocol —
-all cryptographic operations are bound to keys, not to the identifier.
+An **account** has two names. The server's is a 36-character UUID issued
+at registration; it MUST be treated as opaque. Its **address** is the
+Ed25519 recovery public key its recovery phrase derives
+([Chapter 11](./11-account-recovery.md)), which does not depend on a
+server; an invite and a contact card carry it
+([Chapter 15](./15-contacts-and-invites.md)). All cryptographic
+operations are bound to device keys, not to either name.
 
-An identity may have one or more active **devices**. All E2EE key
+An account has one or more active **devices**. All E2EE key
 material is device-scoped: the server stores public keys only, never
 private keys, and the key-service protobuf explicitly treats all keys
-as device-specific (`construct-server/shared/proto/services/key_service.proto:17`-`:18`).
+as device-specific (`construct-server/shared/proto/services/key_service.proto`).
 A device is uniquely identified by a 32-character hex string derived
 deterministically from its identity public key (see §3.4).
 
@@ -28,7 +32,8 @@ Implementations MUST NOT mix the two identifier spaces — using a
 device-id where a user-id is expected (or vice versa) breaks the
 Associated Data (AD) check in the Double Ratchet AEAD and causes
 permanent decryption failure. The reference implementation enforces
-this through distinct Rust types (`ServerUserId`, `CryptoDeviceId`).
+this through distinct types (`ServerUserId`, `CryptoDeviceId`) in the core
+and in each client.
 
 ## 3.2 Key inventory
 
@@ -39,12 +44,12 @@ the reference uses `rand::rngs::OsRng`.
 | Key | Algorithm | Lifetime | Size (pub / priv) | Role |
 |---|---|---|---|---|
 | Identity key (IK) | X25519 | Permanent | 32 B / 32 B | Long-term key agreement seed |
-| Signing key (SK) | Ed25519 | Permanent | 32 B / 32 B | Signs prekey bundles |
+| Signing key (SK) | Ed25519 | Permanent | 32 B / 32 B | Signs prekeys; signs the device in at the server |
 | Signed prekey (SPK) | X25519 | Rotate weekly; clean peer acceptance ≤ 30 days | 32 B / 32 B | Medium-term, rotated periodically |
 | One-time prekeys (OPK) | X25519 | Single use | 32 B / 32 B | Consumed on first message |
 | ML-KEM-1024 signed prekey (KEM-SPK; proto name `kyber_pre_key`) | ML-KEM-1024 | Rotate periodically; refused by peers when its signed `created_at` is > 30 days old | 1568 B / 64 B seed | Post-quantum part of every handshake |
 | ML-KEM-1024 one-time prekeys (KEM-OPK; proto name `kyber_one_time_pre_key`) | ML-KEM-1024 | Single use | 1568 B / 64 B seed | Post-quantum, consumed on use |
-| Hybrid signature identity key | Ed25519 + ML-DSA-65 | Permanent; required to be opened to | 1984 B / 2016 B | PQ attestation key bound to the device signing key |
+| Hybrid signature identity key | Ed25519 + ML-DSA-65 | Permanent; required to be opened to | 1984 B / 2016 B | Signs prekeys; vouches for the account's other devices ([14](./14-own-devices.md)) |
 
 The X25519 and Ed25519 sizes are fixed by the underlying curves
 (Curve25519, Edwards25519). The ML-KEM-1024 sizes are fixed by NIST
@@ -52,7 +57,7 @@ FIPS 203 (public key 1568 bytes, ciphertext 1568 bytes); the core keeps
 the secret as the 64-byte seed it was generated from. ML-KEM-768 appears
 only in the Suite 4 ratchet, never as a published prekey. The
 hybrid signature sizes come from the implemented Ed25519 + ML-DSA-65
-format in `construct-core/src/crypto/suites/hybrid.rs:1`-`:35`.
+format in `construct-core/src/crypto/suites/hybrid.rs`.
 
 ## 3.3 Long-term keys
 
@@ -71,9 +76,11 @@ against.
 
 ### Signing key (SK)
 
-A separate Ed25519 keypair used **only** to sign prekey bundles. It
-MUST NOT be reused for any other purpose. Like the IK, it is permanent
-and stored in the platform key store. The split between IK (key
+A separate Ed25519 keypair. It signs prekeys (§3.5), the binding of the
+hybrid identity key (§2.3.3), and the request that signs the device in
+at the server. Every signed message begins with its own label, so a
+signature made for one use does not verify as another. Like the IK, it
+is permanent and stored in the platform key store. The split between IK (key
 agreement) and SK (signatures) follows the Signal convention and lets
 each algorithm be replaced independently.
 
@@ -92,7 +99,7 @@ device_id = LOWER_HEX(SHA-256(IK_pub))[0..32]
 ```
 
 i.e. the lower-case hexadecimal SHA-256 of the 32-byte X25519 identity
-public key, truncated to 32 characters (`construct-core/src/device_id.rs:16`-`:45`).
+public key, truncated to 32 characters (`construct-core/src/device_id.rs`).
 An interoperable implementation MUST produce the same value from the
 same `IK_pub`.
 
@@ -100,12 +107,8 @@ same `IK_pub`.
 a session is a ratchet between two devices, and AD version 3 binds the
 two device ids plus the session id (§5.4). The core checks that a peer's
 identity key derives to the `contact_id` a session is addressed by before
-it seals a first flight to it (`construct-core/src/orchestration/orchestrator.rs:1631`).
+it seals a first flight to it (`construct-core/src/orchestration/orchestrator/session_opening.rs`).
 The server's account UUID never enters the session layer.
-
-> **Corrected 2026-10-16.** Until this revision the paragraph said the
-> opposite — that the AD binds server account UUIDs. Clients moved the
-> session layer to device ids on 2026-08-26; the text was not updated.
 
 ## 3.5 Medium-term keys: signed prekeys
 
@@ -113,14 +116,18 @@ The server's account UUID never enters the session layer.
 
 The SPK is an X25519 keypair generated at registration. The shipping
 client rotates its own SPK every 7 days and force-rotates around day 8
-(`construct-ios` `Services/Crypto/PreKeyRotationService.swift:29`-`:35`).
+(`construct-apple` `Services/Crypto/PreKeyRotationService.swift`).
 The Rust core's clean peer-freshness boundary is
 `SPK_MAX_AGE_SECS = 30 * 24 * 3600`
-(`construct-core/src/crypto/client_api.rs:61`-`:71`). A bundle older
+(`construct-core/src/limits.rs`). A bundle older
 than this boundary is stale for the clean session-init path; the
 reference also exposes an explicit degraded
 `init_session_allowing_stale` path that skips only the freshness check
-while still verifying signatures (`construct-core/src/crypto/client_api.rs:365`-`:379`).
+while still verifying signatures (`construct-core/src/uniffi_bindings.rs`).
+A client that comes upon a stale bundle first waits and asks again: for
+how long, and whether it asks at all, is the core's decision
+(`construct-core/src/orchestration/stale_spk_plan.rs`), because a peer
+that was merely off will rotate as soon as it wakes.
 
 The SPK carries a `spk_rotation_epoch: u32`. Each rotation increments
 this counter monotonically. The current prekey signature does not
@@ -149,7 +156,7 @@ b"KonstruktX3DH-v1" || [0x00, 0x11] || created_at (u64 BE, unix seconds) || KEM_
 ```
 
 twice: with the Ed25519 signing key and with the hybrid identity key
-(`construct-core/src/crypto/kyber_prekey_auth.rs:44`-`:57`). `created_at`
+(`construct-core/src/crypto/kyber_prekey_auth.rs`). `created_at`
 is under both signatures because the bundle's upload time
 (`kyber_spk_uploaded_at`) is the server's own, unsigned claim. An initiator
 refuses a KEM-SPK whose signed `created_at` is more than 30 days old, and
@@ -161,10 +168,10 @@ a v1 signature MUST NOT verify as v2. The protobuf field names still say
 `kyber_*`.
 
 The old secrets of a rotated SPK and KEM-SPK are kept for 14 days
-(`SPK_RETENTION_AFTER_ROTATION_SECS`, `crypto/keys.rs:18`): the relay
+(`SPK_RETENTION_AFTER_ROTATION_SECS`, `construct-core/src/limits.rs`): the relay
 queue holds a message for 7 days (`QUEUE_TTL_SECS`, the server's
 `MESSAGE_TTL_DAYS`), and a handshake to the old key must still open.
-Since construct-core 0.27.1 an initiator does not write on a handshake its
+An initiator does not write on a handshake its
 peer has not answered within 7 days (`MAX_UNANSWERED_HANDSHAKE_AGE_SECS`):
 it retires the state and opens a new one from a fresh bundle. The three
 numbers are one inequality, checked when the core compiles —
@@ -226,14 +233,14 @@ guarantee on its platform:
 | Key | Access class |
 |---|---|
 | IK_priv, SK_priv | After-first-unlock, device-only, non-syncable |
-| Session state, CFE records (incl. `dh_ratchet_private`, RK, chain keys) | After-first-unlock, device-only — a push decrypt runs while the device is locked (`construct-ios` `Security/KeychainManager.swift:21`) |
-| Refresh / auth tokens | After-first-unlock |
+| Session state, CFE records (incl. `dh_ratchet_private`, RK, chain keys) | After-first-unlock, device-only — a push decrypt runs while the device is locked (`construct-apple` `Security/KeychainManager.swift`) |
+| Access token (24 h; there is no refresh token) | After-first-unlock |
 | `device_id` (derived value) | After-first-unlock |
 
-The session blob currently stores `dh_ratchet_private` in cleartext
-within the platform-protected blob. Adding an additional
-encryption-at-rest layer is open work tracked as `SEC-009` in the
-implementation status.
+The session record holds `dh_ratchet_private` in the clear inside the
+platform key store's own protection. A further layer of encryption is
+open work, `SEC-009`. Messages and contacts are kept apart from keys, in
+an encrypted database ([Chapter 17](./17-storage-on-device.md)).
 
 ## 3.9 Public key bundle (wire format)
 
@@ -284,13 +291,15 @@ signature over the bundle) is not a basis of trust: the device signatures
 are what make the bundle independent of the server, and the server's
 signature does not protect against the server.
 
+A client that opens a session asks for the bundle **without its access
+token**, so the request names the peer and not the one who asks
+([Chapter 8](./08-metadata-privacy.md)).
+
 The current schema is message `PreKeyBundle` in
-`construct-server/shared/proto/services/key_service.proto` (fields 25–28
-added with PQXDH v2, 2026-09-25).
+`construct-server/shared/proto/services/key_service.proto`.
 `supports_pq_ratchet` (field 24) was, before PQXDH v2, a capability flag that let a session
-negotiate the PQ ratchet. Since 2026-09-25 the PQ ratchet is mandatory wherever the core's
-`post-quantum` feature is built (§2.4) and nothing reads this field: a client MAY still send it
-for older servers, but a conforming server and client alike MUST ignore it. It is not removed
+negotiate the PQ ratchet. The PQ ratchet is mandatory now (§2.4) and nothing reads this field: a
+conforming server and client alike MUST ignore it. It is not removed
 from the schema, only deprecated — reusing field 24 for something else would let an old bundle's
 stale byte be misread by a new client.
 
@@ -317,12 +326,9 @@ secrecy and post-compromise security properties (Chapters 1 and 5).
 
 The server signs three kinds of object a client checks: sender
 certificates (Chapter 8 §8.3), Key Transparency tree heads (Chapter 13)
-and sticker manifests. Until construct-core 0.32.0 (2026-10-03) all three
-were signed with one Ed25519 key that had no id and no lifetime, and
-clients learned that key from the server's own `/.well-known` document —
-so whoever held the server chose the key clients trusted, and a leaked
-key signed for ever. construct-core 0.32.0 implements the replacement;
-**it is not yet in force, because no root is pinned** (below).
+and sticker manifests. The design below roots all three in a key that
+never touches a server. **It is implemented and not yet in force, because
+no root is pinned** (see "Status today").
 
 **The chain.** Both steps are hybrid Ed25519 + ML-DSA-65 signatures
 (§2.3; both halves must verify):
@@ -347,13 +353,13 @@ preceded it had neither a label nor length prefixes, so `"ab" ‖ "c"` and
 the id a signature names and the key that checks it cannot disagree.
 The format is one crate, `construct-core/server-trust/src/lib.rs`, used
 by the core, the server and the offline root tool alike; its bytes are
-pinned by conformance vectors (`construct-core/tests/conformance/knst_server_trust.json`).
+pinned by conformance vectors (`construct-protos/conformance/knst_server_trust.json`).
 
 **What a client accepts** (`ServerKeyRing`,
-`construct-core/src/crypto/server_trust.rs:139`-`:212`):
+`construct-core/src/crypto/server_trust.rs`):
 
 1. A delegation is admitted only if a pinned root signed it
-   (`verify_rooted`, `:110`). The platform hands delegations to the core
+   (`verify_rooted`). The platform hands delegations to the core
    (`OrchestratorCore::admit_server_delegations`); a server that serves a
    delegation cannot have made it.
 2. A server signature is accepted only from an admitted key, only for the
@@ -362,27 +368,27 @@ pinned by conformance vectors (`construct-core/tests/conformance/knst_server_tru
    the window's end plus the purpose's grace: a sender certificate's grace
    is its one-day maximum lifetime plus the relay's 7-day queue; a tree head
    has none (it is checked when fetched); a sticker manifest is not bounded
-   (`Purpose::grace_secs`, `server-trust/src/lib.rs:99`-`:105`). The grace,
+   (`Purpose::grace_secs`, `server-trust/src/lib.rs`). The grace,
    measured on the verifier's clock, is what ends a leaked key, since its
    holder can write any signing time it likes.
 3. With roots pinned, an object that carries the hybrid signature is judged
    by it **alone** — a good Ed25519 signature beside a failing hybrid one
    does not rescue it. An object without the hybrid signature is still
-   judged by Ed25519 until `HYBRID_REQUIRED` is set (`server_trust.rs:56`,
+   judged by Ed25519 until `HYBRID_REQUIRED` is set (`server_trust.rs`,
    currently `false`, while servers that do not sign hybrid are still
    answering). A delegation not yet admitted is transient: the open waits
    rather than refuses.
 
 **Status today.** `PINNED_ROOTS` is empty
-(`construct-core/src/crypto/server_trust.rs:50`): no root ceremony has
-taken place, so no delegation can be admitted and the hybrid signature
-decides nothing. Until a root is pinned, a client judges certificates and
-tree heads exactly as before 0.32.0 — by Ed25519 against the keys the
+(`construct-core/src/crypto/server_trust.rs`): no delegation can be
+admitted and the hybrid signature decides nothing. Until a root is
+pinned, a client judges certificates and
+tree heads by Ed25519 against the keys the
 platform hands to the core (`set_trusted_server_keys`: the server's
 `/.well-known` key and any keys pinned in the app). The server can
 therefore still choose the key a client trusts, and server signatures are
 not post-quantum (`PQC-2`, [Chapter 7 §7.3](./07-implementation-status.md#73-open-security-issues)).
-What has changed already: the decision is made in the core
+The decision is made in the core
 (`SenderCertificate::verdict`, `key_transparency::verify_proof`), not by
 each client, so it changes for every client at once when a root is pinned.
 The refusal reasons behind those verdicts (`TrustError`) are listed in

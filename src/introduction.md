@@ -1,7 +1,7 @@
 # Introduction
 
-> **Document status:** v0.4.0 — draft, unreleased (see the [Changelog](./changelog.md)).
-> **Implementation reference:** `construct-core` 0.48.x (see [Implementation Status](./07-implementation-status.md)).
+> **Document status:** v0.5.0 — draft (see the [Changelog](./changelog.md)).
+> **Implementation reference:** `construct-core` 0.96.0, checked 2026-12-11 (see [Implementation Status](./07-implementation-status.md)).
 > **Document license:** [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) ·
 > **Reference implementation:** Apache-2.0.
 
@@ -46,9 +46,13 @@ handshake + Double Ratchet for ongoing messaging — extended with:
   abuse resistance.
 - A pluggable transport layer (**VEIL**) designed to keep the messenger
   reachable when the network operator is hostile.
-- A binary FFI envelope (**CFE**) so the Rust crypto core can be shared
-  unchanged across iOS, macOS, Android, and desktop clients without
-  exposing a JSON parsing attack surface.
+- Devices of one account that vouch for each other: the old device signs
+  the keys of the new one, so a device the server added on its own is
+  the one nobody signed ([Chapter 14](./14-own-devices.md)).
+- One Rust core for every client. The core decides what two clients must
+  compute alike — sessions, message formats, retry rules, what a message
+  row holds — and a client shows it
+  ([Components and Repositories](./components.md)).
 
 ## What this document is not
 
@@ -60,10 +64,10 @@ handshake + Double Ratchet for ongoing messaging — extended with:
   implementers, auditors, and readers who want the protocol at the
   level of cryptographic detail needed to reason about it or build a
   compatible client.
-- **Not a full protocol RFC.** This draft now includes the 1:1 wire
-  formats and error registry, but federation and group messaging are
-  still documented at status/design level rather than as complete
-  independent interop specifications.
+- **Not a full protocol RFC.** The 1:1 wire formats and the error
+  registry are here; federation and group messaging are documented at
+  the level of status and design, not as complete interop
+  specifications.
 
 ## Conventions
 
@@ -72,33 +76,38 @@ keywords (MUST, MUST NOT, SHOULD, MAY) where it makes a normative
 requirement on an implementation. Descriptive prose uses ordinary
 English.
 
-Code references take the form `path/to/file.rs:LINE` and point at the
-public reference implementation
-([construct-core](https://github.com/konstruct-msg/construct-core)).
+A code reference is a file and a symbol in it —
+`construct-core/src/knst.rs` (`encode_chunks`) — never a line number,
+which is wrong after the next commit. `scripts/check_citations.py` fails
+when a cited file is gone. A path with no repository in front of it is
+in [construct-core](https://github.com/konstruct-msg/construct-core).
 
-## Honest current status
+## Where to start
+
+| You want to | Read |
+|---|---|
+| Know whether to trust it | [Threat Model](./01-threat-model.md), then [Implementation Status](./07-implementation-status.md) |
+| Understand how a message travels | [The Life of a Message](./life-of-a-message.md) |
+| Work on the code | [Components and Repositories](./components.md), then [The Life of a Message](./life-of-a-message.md) |
+| Write a compatible client | Chapters 2–5, 8 and 14 in order, with the [Error Registry](./appendix-a-errors.md) and the test vectors in [construct-protos](https://github.com/konstruct-msg/construct-protos/tree/main/conformance) |
+| Audit the cryptography | Chapters 2–5, 8, 9, 11, [Appendix B](./appendix-b-pq-comparison.md) |
+
+## Status at a glance
 
 | Area | Status |
 |---|---|
-| Cryptographic core (X3DH, Double Ratchet, hybrid PQ KEM, Suite 4 PQ ratchet) | Implemented and used in production by the iOS TestFlight build. |
-| iOS / macOS client | Production-quality code, distributed via [TestFlight beta](https://testflight.apple.com/join/NH3WssFh). No public App Store release yet. |
-| Android client | Kotlin client on the same core release as iOS; exchanges messages with iOS on the test stand. Debug builds only — no signed release or store distribution yet; no VEIL transport yet. See [Chapter 7 §7.2](./07-implementation-status.md#72-platform-matrix). |
-| Federation (server-to-server) | **Implemented** — inbound + outbound sealed delivery, Ed25519-signed. Multi-node interoperability test outstanding. |
-| Sealed sender | **Implemented and on by default** — all in-scope outgoing user traffic (messages, receipts, call signalling, session-control handshake) is sealed and leaves no server-readable sender id in sealed delivery; identified-downgrade paths are fail-closed. Privacy Pass token *enforcement* runs in `warn` mode (not `enforce`). |
-| MLS group chat | Core implemented and documented in [Chapter 12](./12-group-messaging.md) as design / partial; no shipping product surface and not yet a full normative interop spec. |
-| QUIC / HTTP-3 transport | **In production** — engine-QUIC direct path, plain QUIC in release, with an HTTP/2 fallback. |
-| VEIL veil-front (honest-front transport) | **In production** — the primary obfuscation transport for censored networks. |
-| VEIL obfs4 / WebTunnel (legacy) | **Retired** — cut by active DPI in the target region; superseded by veil-front, standalone relay archived. |
-| External security audit | Planned. Not yet performed. |
+| Cryptographic core (PQXDH v2, Double Ratchet, Suite 4 ratchet) | Implemented; every client uses it. |
+| iOS | Beta through [TestFlight](https://testflight.apple.com/join/NH3WssFh). Not in the App Store yet. |
+| macOS | Beta, notarised disk images in the [construct-apple releases](https://github.com/konstruct-msg/construct-apple/releases). |
+| Android | Beta, in the [construct-android releases](https://github.com/konstruct-msg/construct-android/releases). Not in a store. |
+| Linux and Windows, terminal | In development, on the shared Rust client. |
+| Sealed sender | On for every message a client sends, with no way to switch it off in a release build. Privacy Pass enforcement runs in `warn` mode. |
+| Several devices per account | Implemented: linking, device certificates, history transfer. |
+| Voice and video calls, 1:1 | Implemented on iOS, macOS and Android. |
+| VEIL (censored networks) | In production: `veil-front`. The older obfs4 and WebTunnel transports are retired. |
+| Groups (MLS) | Core implemented; no product surface. [Chapter 12](./12-group-messaging.md) |
+| Federation | Implemented in the server; not run between two operators. |
+| External security audit | Not yet performed. |
 
-## Document layout
-
-| Chapter | Audience |
-|---|---|
-| [Threat Model](./01-threat-model.md) | Who Konstruct protects against, who it doesn't. Read first. |
-| [Cryptographic Primitives](./02-cryptographic-primitives.md) | Exact algorithm choices, key sizes, library versions. |
-| [Identity & Key Hierarchy](./03-identity-key-hierarchy.md) | Long-term, medium-term, and per-session keys. |
-| [Session Handshake](./04-session-handshake.md) | X3DH and the post-quantum extension PQXDH. |
-| [Message Encryption](./05-message-encryption.md) | Double Ratchet, AEAD framing, associated data. |
-| [Transport Layer](./06-transport.md) | gRPC over TLS, VEIL anti-censorship, CFE binary envelope. |
-| [Implementation Status](./07-implementation-status.md) | What works, what's open, what's planned. |
+The detail, per platform and per component, is in
+[Implementation Status](./07-implementation-status.md).

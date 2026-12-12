@@ -10,6 +10,67 @@ The Konstruct Protocol Specification follows
 - **PATCH** — editorial corrections that do not change implementer
   obligations.
 
+## v0.5.0 — *unreleased* (2026-12-11)
+
+Reconciles the specification with construct-core 0.96.0 and with the server, the transports and
+the clients as they are on 2026-12-11; the last reconciliation was with core 0.48.1. Every
+chapter was read against the code. The book now covers the whole system and not only its
+cryptography, and it describes what is: what used to be is in this file only.
+
+**New chapters.** [Components and Repositories](./components.md),
+[The Life of a Message](./life-of-a-message.md), [Own Devices](./14-own-devices.md) (14),
+[Contacts and Invites](./15-contacts-and-invites.md) (15), [Push Notifications](./16-push.md) (16),
+[Storage on the Device](./17-storage-on-device.md) (17).
+
+**Changed in the protocol since core 0.48.1**
+
+- **Post-quantum protection is unconditional** (0.56.0). It is no longer a build option.
+- **Cover traffic is retired** (0.55.0). It was never sent. Padding and the send delay stay.
+- **A contact's devices vouch for each other**: device certificates and their verdicts
+  ([Ch. 14 §14.3](./14-own-devices.md#143-device-certificates)). An unvouched device is announced
+  and not refused.
+- **The account, not the device, owns the intake key** (2026-10-29;
+  [Ch. 9](./09-privacy-pass.md)).
+- **Recovery**: the recovery key is hybrid (Ed25519 + ML-DSA-65), and the proof by Ed25519 alone
+  is retired (0.96.0, breaking; [Ch. 11](./11-account-recovery.md)).
+- **An account has an address**, its recovery public key, carried in invites (version 5) and
+  contact cards; the server resolves it by `route_id` ([Ch. 15 §15.4](./15-contacts-and-invites.md#154-account-address)).
+- **Opening a session**: a first message opens without a one-time prekey when the bundle had none
+  (0.64.0); a stale signed prekey is accepted on a separate path and said to be so (0.65.0); a
+  failed or weaker opening keeps the session already held (0.63.0); refusals are typed.
+- **Ratchet**: the store of skipped keys drops its oldest instead of refusing (0.70.1); a
+  repeated post-quantum position is not taken for a duplicate (0.68.1); a duplicate from a chain
+  already left is recognised (0.77.1).
+- **Sealed deliveries are opened in the core**, which names the route and the writer; the server
+  signs the certificate's body as it stands.
+- **Calls** moved into the core: the state of a call, its signals and its media path
+  (0.73–0.83; [Ch. 10](./10-calls.md)).
+- **History transfer**: a media blob names the id of its message's file (0.72.0, breaking); a
+  file can be imported by the core (0.94–0.95).
+- **Rules that every client applies alike** have a crate of their own, `construct-rules`
+  (0.66.0 and later; [Components](./components.md#the-shared-rules)).
+- **VEIL**: one transport, `veil-front`; choosing it means it is never silently left for the
+  direct path (2026-10-13). The earlier obfuscation transports were retired on 2026-06-12 and
+  their code removed on 2026-10-22.
+- **No refresh token.** A device signs in with its own key; an access token lives 24 hours.
+
+**Corrected: the text was wrong**
+
+- **When a device erases itself** (Appendix A §A.10.1). Only on refusal number 1, over a direct
+  TLS connection. The text required it on any `UNAUTHENTICATED`
+  or `PERMISSION_DENIED`.
+- **Where a feature can be used.** Recovery by shares and history transfer work on Apple devices
+  only, and say so.
+- **Appendix A** lists the errors of 0.96.0.
+
+**Issues** ([Ch. 7 §7.3](./07-implementation-status.md#73-open-security-issues)). New: `PUSH-1`, the
+call push names the caller to Apple; `VEIL-1`, a relay can link the connections of one
+installation. The resolved ones (`FF-1`, `SEC-006`, `DE-2`, `PQR-1`, `PQR-2`, `BF-1`, `PQC-4`)
+are dropped from the list.
+
+**Editorial.** A claim about the code cites a file and a symbol, never a line, and
+`scripts/check_citations.py` checks that the file exists.
+
 ## v0.4.0 — *unreleased* (2026-10-16)
 
 Reconciles the specification with construct-core 0.48.1 (`origin/main`, 2026-10-15); the last
@@ -63,7 +124,7 @@ the minor version, as v0.3.0 did. Also corrects four statements that were alread
   [Ch. 2 §2.6](./02-cryptographic-primitives.md#26-key-zeroization), Ch. 5 §5.8.4): a control
   frame around its body, and the notification peek's text, are zeroised, not merely freed.
 - **VEIL's TLS offers X25519MLKEM768** (2026-10-03, construct-core 0.31.2 pins construct-veil
-  `c3330a4`; [Ch. 1](./01-threat-model.md#post-quantum-coverage), [Ch. 6 §6.5](./06-transport.md#65-veil--anti-censorship-transport-tier),
+  `c3330a4`; [Ch. 1](./01-threat-model.md#post-quantum-coverage), [Ch. 6 §6.5](./06-transport.md#65-veil--the-path-for-blocked-networks),
   Ch. 7 `PQC-6`). Transport TLS moves from "not established" to "partly": the VEIL client offers
   the hybrid group first on `aws-lc-rs`; QUIC still uses `ring` with no hybrid group, and the
   direct path's system TLS is unverified.
@@ -71,7 +132,7 @@ the minor version, as v0.3.0 did. Also corrects four statements that were alread
   [Ch. 3 §3.4](./03-identity-key-hierarchy.md#34-device-identifier)). The session layer has been
   keyed by 32-character device ids since 2026-08-26; the book still named 36-character server
   UUIDs, so the AD lengths it gave (125 / 133 bytes) were wrong — they are 117 / 125.
-- **Corrected: one AD version** ([Ch. 5 §5.4.1](./05-message-encryption.md#541-one-ad-version)).
+- **Corrected: one AD version** ([Ch. 5 §5.4.1](./05-message-encryption.md#541-which-version-is-used)).
   §5.4.1 and the §5.8 pseudocode still prescribed the AD v2 retry that construct-core 0.24.2
   removed and that v0.3.0 already listed as resolved (`SEC-006`).
 - **Appendix A: error and verdict enums added since core 0.28** ([§A.12–§A.18](./appendix-a-errors.md#a12-media-blobs--mediaerror)):
@@ -167,7 +228,7 @@ which that same cutover removed.
 - **The post-quantum half of the ratchet gets per-message forward secrecy**
   ([Ch. 2 §2.4](./02-cryptographic-primitives.md#24-suite-4--sparse-continuous-pq-ratchet-per-message-chains),
   [Ch. 5 §5.1](./05-message-encryption.md#51-session-state),
-  [Ch. 5 §5.8.3](./05-message-encryption.md#583-pq-ratchet-retention-suite-4)). Until now, a
+  [Ch. 5 §5.8.3](./05-message-encryption.md#583-pq-ratchet-retention)). Until now, a
   completed PQ epoch's ML-KEM-768 secret was stored and mixed unchanged into every message key of
   the epoch (`pq_epoch_secret`, up to 4 epochs retained); the classical half of the ratchet
   already had per-message forward secrecy, the post-quantum half only per-epoch. A completed

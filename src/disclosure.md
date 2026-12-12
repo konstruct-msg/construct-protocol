@@ -7,7 +7,7 @@ vulnerability reporting on any of the relevant repositories — your
 report will be visible only to maintainers until a fix is published.
 
 - [construct-core](https://github.com/konstruct-msg/construct-core/security/advisories/new) — cryptographic core
-- [construct-ios](https://github.com/konstruct-msg/construct-ios/security/advisories/new) — iOS / macOS client
+- [construct-apple](https://github.com/konstruct-msg/construct-apple/security/advisories/new) — iOS / macOS client
 - [construct-server](https://github.com/konstruct-msg/construct-server/security/advisories/new) — server-side
 - [construct-veil](https://github.com/konstruct-msg/construct-veil/security/advisories/new) — anti-censorship transport
 - [construct-transport](https://github.com/konstruct-msg/construct-transport/security/advisories/new) — QUIC / HTTP-3 transport (`construct-engine` is archived)
